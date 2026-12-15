@@ -1,5 +1,7 @@
 """Download engine and file layouts, tested offline: computePixels is faked."""
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 import rasterio
@@ -108,7 +110,7 @@ def test_stream_stack(ref_tif, fake_compute, tmp_path):
 def test_stream_per_time(ref_tif, fake_compute, tmp_path):
     out = run(FakeProduct(), ref_tif, path_out=tmp_path / "s1.tif", layout="per_time",
               tile_size=32, showProgress=False)
-    assert [p.rsplit("/", 1)[1] for p in out] == [
+    assert [Path(p).name for p in out] == [
         "s1_2024-01-01.tif", "s1_2024-01-08.tif", "s1_2024-01-15.tif"]
     with rasterio.open(out[1]) as src:
         assert src.count == 2 and src.descriptions == ("a", "b")
@@ -116,6 +118,19 @@ def test_stream_per_time(ref_tif, fake_compute, tmp_path):
     assert one.shape == (1, 70, 100, 2) and one.times == ["2024-01-15"]
     back = eetool.read_raster(out)
     assert np.array_equal(back.data, expected()) and back.times == TIMES
+
+
+def test_stream_per_band(ref_tif, fake_compute, tmp_path):
+    out = run(FakeProduct(), ref_tif, path_out=tmp_path / "te.tif", layout="per_band",
+              tile_size=32, showProgress=False)
+    assert [Path(p).name for p in out] == ["te_a.tif", "te_b.tif"]
+    with rasterio.open(out[1]) as src:
+        assert src.count == 3 and src.descriptions == tuple(TIMES)
+        assert np.array_equal(src.read(), expected()[..., 1])
+    one = eetool.read_raster(out[0])
+    assert one.shape == (3, 70, 100, 1) and one.channels == ["a"] and one.times == TIMES
+    back = eetool.read_raster(out)
+    assert np.array_equal(back.data, expected()) and back.channels == CHANNELS
 
 
 def test_result_to_raster_matches_stream(ref_tif, fake_compute, tmp_path):
@@ -148,7 +163,7 @@ def test_failure_leaves_no_file(ref_tif, monkeypatch, tmp_path):
         raise ee.EEException("Image.select: Pattern 'x' did not match any bands.")
 
     monkeypatch.setattr(ee.data, "computePixels", boom)
-    for layout in ("stack", "per_time"):
+    for layout in ("stack", "per_time", "per_band"):
         with pytest.raises(RuntimeError, match="did not match"):
             run(FakeProduct(), ref_tif, path_out=tmp_path / "o.tif", layout=layout,
                 showProgress=False)

@@ -119,7 +119,8 @@ def run(
     Returns a :class:`RasterResult` whose ``data`` is (time, H, W, channel)
     when ``path_out`` is None. Otherwise streams the tiles to disk without
     holding the whole array in memory and returns the GeoTIFF path
-    (``layout="stack"``) or list of paths (``layout="per_time"``).
+    (``layout="stack"``) or list of paths (``layout="per_time"``: one file
+    per time step; ``layout="per_band"``: one file per channel).
 
     ``showProgress=True`` prints the grid size, scene counts and a progress
     bar of the tiles received from Earth Engine; ``False`` (default) prints

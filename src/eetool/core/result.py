@@ -120,7 +120,9 @@ class RasterResult:
         Write GeoTIFF(s) on the download grid.
 
         ``layout="stack"`` -> one file with time * channel bands (time-major);
-        ``layout="per_time"`` -> one file per time step, ``<stem>_<time>.tif``.
+        ``layout="per_time"`` -> one file per time step, ``<stem>_<time>.tif``;
+        ``layout="per_band"`` -> one file per channel, ``<stem>_<channel>.tif``,
+        each with one band per time step.
         Returns the path, or the list of paths. :func:`eetool.read_raster`
         rebuilds the 4-D array from either.
         """

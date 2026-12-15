@@ -1,7 +1,7 @@
 """
 GeoTIFF writing and reading for 4-D (time, height, width, channel) arrays.
 
-GeoTIFF bands are 2-D, so a 4-D array is stored in one of two layouts:
+GeoTIFF bands are 2-D, so a 4-D array is stored in one of three layouts:
 
 ``"stack"`` (default)
     One file with ``time * channel`` bands in time-major order
@@ -11,6 +11,9 @@ GeoTIFF bands are 2-D, so a 4-D array is stored in one of two layouts:
 ``"per_time"``
     One file per time step, ``<stem>_<time><suffix>``, each with ``channel``
     bands. Handy for long time series or tools that expect one date per file.
+``"per_band"``
+    One file per channel, ``<stem>_<channel><suffix>``, each with ``time``
+    bands (band descriptions = time labels).
 """
 
 from __future__ import annotations
@@ -27,7 +30,7 @@ from rasterio.windows import Window
 from .encoding import Encoding
 from .grid import Grid
 
-LAYOUTS = ("stack", "per_time")
+LAYOUTS = ("stack", "per_time", "per_band")
 
 
 def geotiff_profile(grid: Grid, count: int, encoding: Encoding, **overrides) -> dict:
@@ -70,15 +73,16 @@ def _safe(label: str) -> str:
     return re.sub(r"[^\w.\-]+", "_", str(label))
 
 
-def output_paths(path, times, layout: str) -> list[Path]:
+def output_paths(path, times, layout: str, channels=()) -> list[Path]:
     """Files that ``layout`` produces for ``path``."""
     _check_layout(layout)
     path = Path(path)
     if layout == "stack":
         return [path]
+    labels = times if layout == "per_time" else channels
     suffix = path.suffix or ".tif"
-    return [path.with_name(f"{path.stem if path.suffix else path.name}_{_safe(t)}{suffix}")
-            for t in times]
+    stem = path.stem if path.suffix else path.name
+    return [path.with_name(f"{stem}_{_safe(x)}{suffix}") for x in labels]
 
 
 def _flat_names(times, channels):
@@ -96,7 +100,7 @@ class RasterWriter:
 
     def __init__(self, path, grid: Grid, times, channels, encoding: Encoding,
                  tags: dict | None = None, layout: str = "stack", **profile_overrides):
-        self.paths = output_paths(path, times, layout)
+        self.paths = output_paths(path, times, layout, channels)
         self.layout = layout
         self.encoding = encoding
         self.n_channels = len(channels)
@@ -112,10 +116,16 @@ class RasterWriter:
                 self._open(self._tmp[0], grid, names,
                            {**base_tags, "eetool_times": json.dumps(list(times))},
                            profile_overrides)
-            else:
+            elif layout == "per_time":
                 for tmp, t in zip(self._tmp, times):
                     self._open(tmp, grid, channels,
                                {**base_tags, "eetool_times": json.dumps([t])},
+                               profile_overrides)
+            else:  # per_band
+                for tmp, c in zip(self._tmp, channels):
+                    self._open(tmp, grid, times,
+                               {**base_tags, "eetool_channels": json.dumps([c]),
+                                "eetool_times": json.dumps(list(times))},
                                profile_overrides)
         except BaseException:
             self.abort()
@@ -137,9 +147,12 @@ class RasterWriter:
         window = Window(col, row, w, h)
         if self.layout == "stack":
             self._dst[0].write(block.transpose(0, 3, 1, 2).reshape(t * c, h, w), window=window)
-        else:
+        elif self.layout == "per_time":
             for i, dst in enumerate(self._dst):
                 dst.write(block[i].transpose(2, 0, 1), window=window)
+        else:  # per_band: (time, h, w) per channel
+            for i, dst in enumerate(self._dst):
+                dst.write(block[..., i], window=window)
 
     def close(self) -> list[str]:
         for dst in self._dst:
@@ -170,7 +183,8 @@ def write_raster(path, data: np.ndarray, grid: Grid, times, channels, encoding: 
                  tags: dict | None = None, layout: str = "stack", **profile_overrides):
     """
     Write a (time, height, width, channel) array on ``grid``.
-    Returns the path (``"stack"``) or the list of paths (``"per_time"``).
+    Returns the path (``"stack"``) or the list of paths (``"per_time"``,
+    ``"per_band"``).
     """
     data = np.asarray(data)
     expected = (len(times), grid.height, grid.width, len(channels))
@@ -219,7 +233,8 @@ def read_raster(path):
     :class:`eetool.RasterResult` with ``data`` of shape (time, H, W, channel).
 
     ``path`` is one file, or a list of per-time files (concatenated along
-    time). Plain GeoTIFFs are read as one time step with bands as channels.
+    time) or per-band files (concatenated along channel). Plain GeoTIFFs are
+    read as one time step with bands as channels.
     """
     from .result import RasterResult
 
@@ -229,11 +244,18 @@ def read_raster(path):
     parts = [_read_one(p) for p in paths]
     data, times, channels, grid, encoding, meta = parts[0]
     for d, t, c, g, e, _ in parts[1:]:
-        if c != channels or g != grid or e != encoding:
-            raise ValueError("Files differ in channels, grid or encoding")
+        if g != grid or e != encoding:
+            raise ValueError("Files differ in grid or encoding")
     if len(parts) > 1:
-        data = np.concatenate([p[0] for p in parts], axis=0)
-        times = [t for p in parts for t in p[1]]
+        if all(p[2] == channels for p in parts):        # per_time files
+            data = np.concatenate([p[0] for p in parts], axis=0)
+            times = [t for p in parts for t in p[1]]
+        elif all(p[1] == times for p in parts):         # per_band files
+            data = np.concatenate([p[0] for p in parts], axis=3)
+            channels = [c for p in parts for c in p[2]]
+        else:
+            raise ValueError("Files share neither their channels (per_time) "
+                             "nor their times (per_band)")
     meta = {k: v for k, v in meta.items() if k != "eetool_product"}
     product = parts[0][5].get("eetool_product", "")
     return RasterResult(data, times, channels, grid, encoding, product, meta)
