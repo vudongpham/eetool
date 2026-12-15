@@ -21,13 +21,16 @@ from typing import Union
 
 import numpy as np
 
-from .grid import Grid, GridLike, resolve_grid
+from .grid import Grid, GridLike, Tile, resolve_grid
 from .io import LAYOUTS, RasterWriter
 from .product import Product, get_product
 from .result import RasterResult
 
-#: Earth Engine's computePixels payload limit is 48 MB; keep a margin.
-MAX_REQUEST_BYTES = 40 * 1024 ** 2
+#: Earth Engine's computePixels limit. EE counts (dtype size + 1) bytes per
+#: value, whatever the dtype and mask: int16 = 3, uint16 = 3, float32 = 5.
+EE_REQUEST_LIMIT = 48 * 1024 ** 2
+#: budget used to size tiles (a margin below the limit)
+MAX_REQUEST_BYTES = int(EE_REQUEST_LIMIT * 0.9)
 
 # Error messages that will not go away by retrying.
 _NON_RETRYABLE = (
@@ -41,7 +44,12 @@ _NON_RETRYABLE = (
     "please authorize",
     "not been initialized",
     "no project found",
+    "total request size",
+    "memory limit exceeded",
 )
+
+# Errors that a smaller tile avoids: the tile is split in four and retried.
+_TOO_LARGE = ("total request size", "memory limit exceeded")
 
 DOWNLOAD_OPTIONS = ("res", "path_out", "layout", "tile_size", "n_workers", "max_retries",
                     "showProgress")
@@ -73,16 +81,46 @@ def fetch_pixels(image, band_ids, grid_request, max_retries=5):
             time.sleep(min(2 ** attempt, 60) * (0.75 + 0.5 * random.random()))
 
 
-def _safe_tile_size(requested: int, n_bands: int, itemsize: int) -> int:
-    limit = int(np.sqrt(MAX_REQUEST_BYTES / (n_bands * itemsize)))
+def _is_too_large(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(s in msg for s in _TOO_LARGE)
+
+
+def max_tile_size(n_bands: int, itemsize: int) -> int:
+    """Largest square tile side (pixels, multiple of 16 when >= 16) whose
+    ``computePixels`` request stays under the Earth Engine size limit."""
+    side = int(np.sqrt(MAX_REQUEST_BYTES / (n_bands * (itemsize + 1))))
+    return side // 16 * 16 if side >= 16 else max(1, side)
+
+
+def choose_tile_size(requested: int | None, default: int, n_bands: int, itemsize: int) -> int:
+    """
+    ``requested=None`` -> ``default``, shrunk to fit the request limit (silent).
+    An explicit ``requested`` that is too large is shrunk with a warning.
+    """
+    limit = max_tile_size(n_bands, itemsize)
+    if requested is None:
+        return min(default, limit)
+    requested = int(requested)
+    if requested < 1:
+        raise ValueError("tile_size must be >= 1")
     if requested > limit:
-        size = max(16, limit // 16 * 16)
         warnings.warn(
             f"tile_size={requested} with {n_bands} bands exceeds the Earth Engine "
-            f"request limit; using tile_size={size}.", stacklevel=3,
+            f"request limit; using tile_size={limit}.", stacklevel=4,
         )
-        return size
+        return limit
     return requested
+
+
+def _split(tile: Tile) -> list[Tile]:
+    """Split a tile in four (or two, if it is one pixel thin)."""
+    h1, w1 = (tile.height + 1) // 2, (tile.width + 1) // 2
+    rows = [(tile.row, h1), (tile.row + h1, tile.height - h1)] if tile.height > 1 \
+        else [(tile.row, 1)]
+    cols = [(tile.col, w1), (tile.col + w1, tile.width - w1)] if tile.width > 1 \
+        else [(tile.col, 1)]
+    return [Tile(r, c, h, w) for r, h in rows for c, w in cols]
 
 
 def _fmt_seconds(s: float) -> str:
@@ -122,6 +160,11 @@ def run(
     (``layout="stack"``) or list of paths (``layout="per_time"``: one file
     per time step; ``layout="per_band"``: one file per channel).
 
+    ``tile_size=None`` picks the tile side automatically: ``product.default_tile``
+    (256), shrunk so that one request (time * channel bands) fits the Earth
+    Engine limit. A tile Earth Engine still refuses as too large (request size
+    or memory) is split in four and fetched again.
+
     ``showProgress=True`` prints the grid size, scene counts and a progress
     bar of the tiles received from Earth Engine; ``False`` (default) prints
     nothing and skips the extra scene-count queries.
@@ -139,23 +182,37 @@ def run(
         raise ValueError(f"{product!r} has no output bands")
     band_ids = [f"b{i:04d}" for i in range(n_bands)]
     itemsize = np.dtype(product.encoding.dtype).itemsize
-    tile_size = _safe_tile_size(tile_size or product.default_tile, n_bands, itemsize)
+    tile_size = choose_tile_size(tile_size, product.default_tile, n_bands, itemsize)
     tiles = grid.tiles(tile_size)
 
     if showProgress:
         size_mb = grid.width * grid.height * n_bands * itemsize / 1024 ** 2
         print(f"[eetool] {product.name}: {n_t} time(s) x {n_c} channel(s), grid "
               f"{grid.width} x {grid.height} px @ {grid.res:g}, "
-              f"{len(tiles)} tiles, ~{size_mb:,.0f} MB {product.encoding.dtype}")
+              f"{len(tiles)} tiles of {tile_size} px, ~{size_mb:,.0f} MB "
+              f"{product.encoding.dtype}")
 
     product.prepare(grid, showProgress)
 
     tags = {"eetool_product": product.name, **product.metadata()}
 
-    def work(tile):
+    def fetch_tile(tile):
+        """(time * channel, h, w); a tile Earth Engine finds too large is split."""
         image = product.request_image(grid, tile, band_ids)
         try:
-            data = fetch_pixels(image, band_ids, grid.tile_grid_request(tile), max_retries)
+            return fetch_pixels(image, band_ids, grid.tile_grid_request(tile), max_retries)
+        except Exception as exc:
+            if not _is_too_large(exc) or tile.height * tile.width == 1:
+                raise
+        out = np.empty((n_bands, tile.height, tile.width), dtype=product.encoding.dtype)
+        for sub in _split(tile):
+            r, c = sub.row - tile.row, sub.col - tile.col
+            out[:, r:r + sub.height, c:c + sub.width] = fetch_tile(sub)
+        return out
+
+    def work(tile):
+        try:
+            data = fetch_tile(tile)
         except Exception as exc:
             raise RuntimeError(f"Tile {tile} failed: {exc}") from exc
         # (time * channel, h, w), time-major -> (time, h, w, channel)

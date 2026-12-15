@@ -187,10 +187,51 @@ def test_retry_transient(ref_tif, monkeypatch):
     assert (res.data == 1).all()
 
 
-def test_tile_size_capped():
-    from eetool.core.download import _safe_tile_size
-    with pytest.warns(UserWarning):
-        assert _safe_tile_size(4096, 64, 2) <= 572
+def test_tile_size_adapts_to_bands():
+    import warnings
+    from eetool.core.download import EE_REQUEST_LIMIT, choose_tile_size, max_tile_size
+
+    # Earth Engine counts (itemsize + 1) bytes per value; sizes verified live:
+    # 318 int16 bands fit at 208 px, 438 int16 bands at 176 px (208 px is refused)
+    assert max_tile_size(318, 2) == 208 and max_tile_size(438, 2) == 176
+    assert 208 ** 2 * 438 * 3 > EE_REQUEST_LIMIT
+    for n_bands, itemsize in [(1, 1), (6, 2), (64, 2), (438, 2), (1000, 4), (10 ** 6, 2)]:
+        side = max_tile_size(n_bands, itemsize)
+        assert side >= 1 and side ** 2 * n_bands * (itemsize + 1) <= EE_REQUEST_LIMIT
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")                     # default: shrinks silently
+        assert choose_tile_size(None, 256, 438, 2) == 176
+        assert choose_tile_size(None, 256, 6, 2) == 256
+        assert choose_tile_size(100, 256, 438, 2) == 100   # explicit and small: kept
+    with pytest.warns(UserWarning):                        # explicit and too large
+        assert choose_tile_size(4096, 256, 64, 2) == max_tile_size(64, 2)
+
+
+def test_too_large_tile_is_split(ref_tif, monkeypatch):
+    sizes = []
+
+    def picky(request):
+        h = request["grid"]["dimensions"]["height"]
+        w = request["grid"]["dimensions"]["width"]
+        sizes.append((h, w))
+        if h * w > 300:
+            raise ee.EEException("Total request size (99999999 bytes) must be less than "
+                                 "or equal to 50331648 bytes.")
+        g = request["grid"]["affineTransform"]
+        rows = (5000000 - g["translateY"]) / 30 + np.arange(h)
+        cols = (g["translateX"] - 500000) / 30 + np.arange(w)
+        rr, cc = np.meshgrid(rows, cols, indexing="ij")
+        out = np.zeros((h, w), dtype=[(b, "i2") for b in request["bandIds"]])
+        for i, b in enumerate(request["bandIds"]):
+            t, c = divmod(i, 2)
+            out[b] = 1000 * t + (rr if c == 0 else 100 + cc)
+        return out
+
+    monkeypatch.setattr(ee.data, "computePixels", picky)
+    monkeypatch.setattr("time.sleep", lambda s: pytest.fail("too-large must not be retried"))
+    res = run(FakeProduct(), ref_tif, tile_size=64, n_workers=2)
+    assert np.array_equal(res.data, expected())
+    assert max(h * w for h, w in sizes) == 64 * 64 and min(h * w for h, w in sizes) <= 300
 
 
 def test_download_by_name_kwargs_split():

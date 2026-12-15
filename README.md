@@ -24,7 +24,7 @@ All `ee_get_*` functions take these.
 | `res` | `None` | Pixel size in CRS units; `None` = 30 (Landsat/S2), 10 (S1, embedding) |
 | `path_out` | `None` | `None` = return a `RasterResult`; a path = write GeoTIFF(s), return path(s) |
 | `layout` | `"stack"` | With `path_out`, see below |
-| `tile_size` | `256` | Pixels per tile side per request |
+| `tile_size` | `None` | Pixels per tile side per request; `None` = auto (256, smaller when there are many bands, so a request stays under the Earth Engine limit). A tile that is still too large is split automatically |
 | `n_workers` | `4` | Tiles requested in parallel (Earth Engine allows 40 requests per project) |
 | `max_retries` | `5` | Retries per tile |
 | `showProgress` | `False` | Print grid size, scene counts and a progress bar |

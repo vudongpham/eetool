@@ -53,7 +53,8 @@ class Product(ABC):
     #: pixel size used when the caller passes ``res=None`` and the
     #: reference is a raster path (``None`` -> the reference's own pixel size)
     default_res: ClassVar[float | None] = None
-    #: default tile size in pixels
+    #: tile side in pixels used when ``tile_size=None``; shrunk automatically
+    #: when the bands of one tile would exceed the Earth Engine request limit
     default_tile: ClassVar[int] = 256
 
     #: how values are stored; set as class attribute or in ``__init__``
