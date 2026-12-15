@@ -44,6 +44,48 @@ def test_stm_validation():
         LandsatS2STM("20240101", "20241231", sensors=["L8", "S2"])
 
 
+def test_hls_option():
+    import warnings
+
+    normal = LandsatS2TE("20240101", "20241231")
+    assert not normal.hls and normal.landsat_keys == ["L4", "L5", "L7", "L8", "L9"]
+    assert normal.s2_platforms is None and "source" not in normal.metadata()
+
+    hls = LandsatS2TE("20240101", "20241231", use_harmonized_landsat_s2=True)
+    assert hls.hls and hls.landsat_keys == ["L8", "L9"] and hls.s2_platforms == []
+    assert hls.channels == ["blue", "green", "red", "nir", "swir1", "swir2"]
+    assert "HLS" in hls.metadata()["source"]
+    s2 = LandsatS2STM("20240101", "20241231", sensors=["S2A"], use_harmonized_landsat_s2=True)
+    assert len(s2.channels) == 10
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # HLS mixes L + S2 without the pooling warning
+        LandsatS2STM("20240101", "20241231", sensors=["L8", "S2"], use_harmonized_landsat_s2=True)
+    with pytest.raises(ValueError, match="Landsat 8/9 only"):
+        LandsatS2TE("20240101", "20241231", sensors=["L7", "L8"], use_harmonized_landsat_s2=True)
+
+
+def test_hls_coverage_warnings():
+    import warnings
+
+    def warned(*args, **kw):
+        with warnings.catch_warnings(record=True) as rec:
+            warnings.simplefilter("always")
+            LandsatS2TE(*args, use_harmonized_landsat_s2=True, **kw)
+        return " ".join(str(w.message) for w in rec)
+
+    assert "all NoData" in warned("20100101", "20121231")          # before HLS
+    msg = warned("20120101", "20141231")                            # L8 starts mid-period
+    assert "nothing before 2013-04-11" in msg and "L9" in msg and "Sentinel-2" in msg
+    assert "no data at all in the period for Sentinel-2B" in warned(
+        "20160101", "20161231", sensors=["L8", "S2B"])
+    assert warned("20220101", "20241231") == ""                     # fully covered
+    assert warned("20200101", "20241231", sensors=["L8", "S2"]) == ""
+    assert warned("20100101", "20121231").count("NoData") == 1
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # the default mode never checks HLS coverage
+        LandsatS2TE("19900101", "19901231", sensors=["L5"])
+
+
 def test_s1_band_names():
     p = S1Composite("20240101", "20241231", polarizations=["vv", "VH"], time_step=100, orbit="desc")
     assert p.orbit == "DESCENDING"

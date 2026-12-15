@@ -29,6 +29,32 @@ raster or vector file. Every function returns a 4-D array
 Asking for `re1`, `re2`, `re3` or `bnir` while a Landsat sensor is selected
 raises an error.
 
+### Harmonized Landsat Sentinel-2 (HLS)
+
+`use_harmonized_landsat_s2=True` (in `ee_get_landsat_s2_te` and
+`ee_get_landsat_s2_stm`) reads NASA's HLS v2.0 instead of the Landsat
+Collection 2 and Sentinel-2 L2A collections. HLS puts Landsat 8/9 and
+Sentinel-2 on one 30 m grid, normalises them for view angle (BRDF) and
+adjusts the Sentinel-2 bands to match Landsat OLI. This makes the HLS option
+the better choice when you mix Landsat and Sentinel-2.
+
+- Only `"L8"`, `"L9"` and Sentinel-2 (`"S2"`, `"S2A"`, ...) can be selected;
+  `"L4"`, `"L5"` or `"L7"` raise an error. Default `sensors`: `("L8", "L9", "S2")`.
+- Bands are as above; the Sentinel-2 red-edge bands and `bnir` (B8) are
+  available but are not bandpass-adjusted.
+- `s2_cs_threshold` is not used: HLS is masked with its own `Fmask` band.
+- HLS starts later than the source collections: L8 2013-04-11, L9 2021-10-31,
+  S2A 2015-11-28, S2B 2017-04-24, S2C 2025-01-21. Dates before that are
+  NoData. A warning is raised if the period starts before any selected sensor
+  has HLS data, or if a selected sensor has none in the period; with no HLS
+  data at all the output is all NoData. Use `use_harmonized_landsat_s2=False`
+  for older dates.
+
+```python
+te = ee_get_landsat_s2_te("ref.gpkg", "2024-01-01", "2024-12-31", time_step=10,
+                          use_harmonized_landsat_s2=True)
+```
+
 Sentinel-1 GRD (`ee_get_s1_composite`) and the Google Satellite Embedding
 (`ee_get_annual_embedding`) have their own functions.
 
@@ -45,6 +71,8 @@ Each function reads these Earth Engine `ImageCollection`s:
 | | `"L9"` | [`LANDSAT/LC09/C02/T1_L2`](https://developers.google.com/earth-engine/datasets/catalog/LANDSAT_LC09_C02_T1_L2) |
 | | `"S2"`, `"S2A"`, ... | [`COPERNICUS/S2_SR_HARMONIZED`](https://developers.google.com/earth-engine/datasets/catalog/COPERNICUS_S2_SR_HARMONIZED) |
 | | S2 cloud mask | [`GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED`](https://developers.google.com/earth-engine/datasets/catalog/GOOGLE_CLOUD_SCORE_PLUS_V1_S2_HARMONIZED) (band `cs_cdf`) |
+| same, with `use_harmonized_landsat_s2=True` | `"L8"`, `"L9"` | [`NASA/HLS/HLSL30/v002`](https://developers.google.com/earth-engine/datasets/catalog/NASA_HLS_HLSL30_v002) |
+| | `"S2"`, `"S2A"`, ... | [`NASA/HLS/HLSS30/v002`](https://developers.google.com/earth-engine/datasets/catalog/NASA_HLS_HLSS30_v002) |
 | `ee_get_s1_composite` | Sentinel-1 GRD, IW mode | [`COPERNICUS/S1_GRD`](https://developers.google.com/earth-engine/datasets/catalog/COPERNICUS_S1_GRD) |
 | `ee_get_annual_embedding` | Satellite Embedding | [`GOOGLE/SATELLITE_EMBEDDING/V1/ANNUAL`](https://developers.google.com/earth-engine/datasets/catalog/GOOGLE_SATELLITE_EMBEDDING_V1_ANNUAL) |
 
@@ -63,6 +91,13 @@ How each source is used:
   `cs_cdf < s2_cs_threshold`, plus `SCL` classes 0 (no data), 1 (defective) and
   11 (snow, if `mask_snow=True`). `max_scene_cloud` filters on
   `CLOUDY_PIXEL_PERCENTAGE`; `S2A`/`S2B`/`S2C` filter on `SPACECRAFT_NAME`.
+- **HLS** (`use_harmonized_landsat_s2=True`): HLSL30 bands
+  `B2 B3 B4 B5 B6 B7` and HLSS30 bands `B2 B3 B4 B5 B6 B7 B8 B8A B11 B12`,
+  already reflectance (no scaling). Masked with `Fmask` bits 1 (cloud),
+  2 (adjacent to cloud/shadow), 3 (cloud shadow) and 4 (snow/ice, if
+  `mask_snow=True`). `max_scene_cloud` filters on `CLOUD_COVERAGE`; `L8`/`L9`
+  filter on the `LANDSAT_PRODUCT_ID` prefix (`LC08`/`LC09`) and
+  `S2A`/`S2B`/... on the `PRODUCT_URI` prefix.
 - **Sentinel-1**: GRD scenes in `instrumentMode = IW` with the requested
   polarisations (`transmitterReceiverPolarisation`), already calibrated and
   terrain-corrected to dB by Earth Engine. `orbit`, `relative_orbits` and
@@ -165,7 +200,7 @@ whatever the function, so:
 | Argument | Default | Meaning |
 |---|---|---|
 | `time_step` | `7` | Days per step; the last step stops at `end_date` |
-| `sensors` | `("L4", "L5", "L7", "L8", "L9")` | See "Sensors and bands" |
+| `sensors` | `None` = `("L4", "L5", "L7", "L8", "L9")`, or `("L8", "L9", "S2")` with HLS | See "Sensors and bands" |
 | `bands` | `None` | See "Sensors and bands" |
 | `reducer` | `"mean"` | `"mean"`, `"median"`, `"min"` or `"max"` of the clear observations in a step |
 | `NoDataOut` | `-9999` | Value for no data (no clear observation, or no scene in a step). Integer in -32768..32767 |
@@ -174,6 +209,7 @@ whatever the function, so:
 | `s2_nir` | `"B8A"` | Landsat + S2 mixed only: S2 band used as `nir` (`"B8A"` or `"B8"`) |
 | `mask_snow` | `True` | Also mask snow and ice |
 | `resample` | `None` | `None` (nearest), `"bilinear"` or `"bicubic"` |
+| `use_harmonized_landsat_s2` | `False` | `True` = read NASA HLS (L8/L9 + S2, harmonized); see "Harmonized Landsat Sentinel-2" |
 
 Output: int16, reflectance × 10000.
 

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import re
 import warnings
-from datetime import timedelta
+from datetime import date, timedelta
 from typing import Sequence
 
 import numpy as np
@@ -44,6 +44,26 @@ LANDSAT_COLLECTIONS = {
 # Sentinel-2 L2A (harmonized: post-2022 baseline offset already removed)
 S2_COLLECTION = "COPERNICUS/S2_SR_HARMONIZED"
 S2_CLOUD_SCORE = "GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED"
+
+# NASA Harmonized Landsat Sentinel-2 (HLS v2.0): Landsat 8/9 OLI and Sentinel-2
+# MSI on one 30 m grid, BRDF-normalised and bandpass-adjusted to OLI.
+# Reflectance in Earth Engine is already 0-1 (no scale factor needed).
+HLS_L30_COLLECTION = "NASA/HLS/HLSL30/v002"
+HLS_S30_COLLECTION = "NASA/HLS/HLSS30/v002"
+#: Landsat sensors covered by HLSL30 (OLI only)
+HLS_LANDSAT_KEYS = ("L8", "L9")
+_HLS_L30_BANDS = ["B2", "B3", "B4", "B5", "B6", "B7"]  # blue .. swir2, as COMMON_BANDS
+#: first HLS acquisition of each sensor (HLSL30 / HLSS30 v002 in Earth Engine)
+HLS_FIRST_DATE = {
+    "L8": date(2013, 4, 11),
+    "L9": date(2021, 10, 31),
+    "Sentinel-2A": date(2015, 11, 28),
+    "Sentinel-2B": date(2017, 4, 24),
+    "Sentinel-2C": date(2025, 1, 21),
+}
+#: default sensors with / without ``use_harmonized_landsat_s2``
+DEFAULT_SENSORS = ("L4", "L5", "L7", "L8", "L9")
+DEFAULT_HLS_SENSORS = ("L8", "L9", "S2")
 
 ENCODING = Encoding.scaled(10000, dtype="int16", nodata=-9999)
 DEFAULT_NODATA = -9999
@@ -176,16 +196,26 @@ class _LandsatS2Base(Product):
         self,
         start_date,
         end_date,
-        sensors: Sequence[str] = ("L4", "L5", "L7", "L8", "L9"),
+        sensors: Sequence[str] | None = None,
         bands: Sequence[str] | None = None,
         max_scene_cloud: float | None = None,
         s2_nir: str = "B8A",
         s2_cs_threshold: float = 0.6,
         mask_snow: bool = True,
         resample: str | None = None,
+        use_harmonized_landsat_s2: bool = False,
     ):
         self.period = resolve_period(start_date, end_date)
+        self.hls = bool(use_harmonized_landsat_s2)
+        if sensors is None:
+            sensors = DEFAULT_HLS_SENSORS if self.hls else DEFAULT_SENSORS
         self.landsat_keys, self.s2_platforms = parse_sensors(sensors)
+        if self.hls:
+            not_hls = [k for k in self.landsat_keys if k not in HLS_LANDSAT_KEYS]
+            if not_hls:
+                raise ValueError(
+                    f"use_harmonized_landsat_s2=True covers Landsat 8/9 only (HLSL30); "
+                    f"remove {not_hls} from sensors or set use_harmonized_landsat_s2=False.")
         self.s2_only = not self.landsat_keys
         self.bands = parse_bands(bands, self.s2_only)
         if s2_nir not in ("B8A", "B8"):
@@ -200,22 +230,58 @@ class _LandsatS2Base(Product):
         self.mask_snow = mask_snow
         self.resample = resample
 
-        if self.landsat_keys and self.s2_platforms is not None:
+        if self.landsat_keys and self.s2_platforms is not None and not self.hls:
             warnings.warn(
                 "Landsat and Sentinel-2 scenes are pooled into one stack without "
                 "spectral band adjustment (no HLS-style harmonisation).",
                 stacklevel=4,
             )
+        if self.hls:
+            self._warn_hls_coverage()
+
+    def _warn_hls_coverage(self):
+        """Warn when (part of) the period lies before the HLS data of the sensors."""
+        first_day, last_day = self.period.start, self.period.end - timedelta(days=1)
+        starts = {k: HLS_FIRST_DATE[k] for k in self.landsat_keys}
+        if self.s2_platforms == []:  # every platform: from the first one on
+            starts["Sentinel-2"] = HLS_FIRST_DATE["Sentinel-2A"]
+        for p in self.s2_platforms or []:
+            if p in HLS_FIRST_DATE:  # unknown (future) platforms: no check
+                starts[p] = HLS_FIRST_DATE[p]
+        if not starts:
+            return
+        listing = ", ".join(f"{k} from {d}" for k, d in starts.items())
+        earliest = min(starts.values())
+        if earliest > last_day:
+            warnings.warn(
+                f"No HLS data in {first_day} .. {last_day} for the selected sensors "
+                f"(HLS has {listing}); the output will be all NoData. For older "
+                "dates use use_harmonized_landsat_s2=False (Landsat Collection 2, "
+                "back to 1982).", stacklevel=5)
+            return
+        notes = []
+        if first_day < earliest:
+            notes.append(f"nothing before {earliest}, so that part of the period is NoData")
+        none = [k for k, d in starts.items() if d > last_day]
+        if none:
+            notes.append(f"no data at all in the period for {', '.join(none)}")
+        if notes:
+            warnings.warn(
+                f"HLS covers only part of {first_day} .. {last_day} ({listing}): "
+                + "; ".join(notes) + ".", stacklevel=5)
 
     def metadata(self) -> dict:
         sensors = list(self.landsat_keys)
         if self.s2_platforms is not None:
             sensors += self.s2_platforms or ["Sentinel-2 (all)"]
-        return {
+        meta = {
             "sensors": ",".join(sensors),
             "start_date": self.period.start.isoformat(),
             "end_date": (self.period.end - timedelta(days=1)).isoformat(),
         }
+        if self.hls:
+            meta["source"] = f"HLS v2.0 ({HLS_L30_COLLECTION}, {HLS_S30_COLLECTION})"
+        return meta
 
     # -- collections -------------------------------------------------------
     def _filter(self, coll, region, cloud_property):
@@ -230,15 +296,67 @@ class _LandsatS2Base(Product):
     def _raw_landsat(self, key, region):
         import ee
 
+        if self.hls:
+            # HLSL30 holds L8 and L9 together; the input scene ID (LC08_... /
+            # LC09_...) tells them apart
+            coll = self._filter(ee.ImageCollection(HLS_L30_COLLECTION), region, "CLOUD_COVERAGE")
+            return coll.filter(ee.Filter.stringStartsWith("LANDSAT_PRODUCT_ID", f"LC0{key[1]}"))
         return self._filter(ee.ImageCollection(LANDSAT_COLLECTIONS[key][0]), region, "CLOUD_COVER")
+
+    def _raw_landsat_all(self, region):
+        """Every selected Landsat sensor in one collection."""
+        import ee
+
+        if self.hls and set(self.landsat_keys) == set(HLS_LANDSAT_KEYS):
+            # all of HLSL30: no need to split it by spacecraft
+            return self._filter(ee.ImageCollection(HLS_L30_COLLECTION), region, "CLOUD_COVERAGE")
+        cols = [self._raw_landsat(k, region) for k in self.landsat_keys]
+        merged = cols[0]
+        for c in cols[1:]:
+            merged = merged.merge(c)
+        return merged
+
+    @staticmethod
+    def _hls_s2_platform(image):
+        """'S2A' / 'S2B' / ... from the HLSS30 input granule name (PRODUCT_URI)."""
+        import ee
+
+        uri = ee.Algorithms.If(image.propertyNames().contains("PRODUCT_URI"),
+                               image.get("PRODUCT_URI"), "S2?")
+        return image.set("eetool_platform", ee.String(uri).slice(0, 3))
 
     def _raw_s2(self, region):
         import ee
 
+        if self.hls:
+            s2 = self._filter(ee.ImageCollection(HLS_S30_COLLECTION), region, "CLOUD_COVERAGE")
+            if self.s2_platforms:
+                s2 = s2.filter(ee.Filter.Or(*[
+                    ee.Filter.stringStartsWith("PRODUCT_URI", f"S2{p[-1]}")
+                    for p in self.s2_platforms]))
+            return s2
         s2 = self._filter(ee.ImageCollection(S2_COLLECTION), region, "CLOUDY_PIXEL_PERCENTAGE")
         if self.s2_platforms:
             s2 = s2.filter(ee.Filter.inList("SPACECRAFT_NAME", self.s2_platforms))
         return s2
+
+    def _s2_names_and_sources(self):
+        """(output band names, Sentinel-2 source bands) for the S2 stack."""
+        names = S2_BANDS if self.s2_only else COMMON_BANDS
+        band_map = dict(S2_BAND_MAP) if self.s2_only else {**S2_BAND_MAP, "nir": self.s2_nir}
+        return names, [band_map[b] for b in names]
+
+    def _prep_hls(self, image, src_bands, names):
+        import ee
+
+        # Fmask bits: 1 cloud, 2 adjacent to cloud/shadow, 3 cloud shadow, 4 snow/ice
+        bits = 0b1110 | ((1 << 4) if self.mask_snow else 0)
+        clear = image.select("Fmask").bitwiseAnd(bits).eq(0)
+        optical = image.select(src_bands, names)
+        if self.resample:
+            optical = optical.resample(self.resample)  # masks stay nearest-neighbour
+        optical = optical.toFloat().updateMask(clear)
+        return ee.Image(optical.copyProperties(image, ["system:time_start"]))
 
     def _prep_landsat(self, image, src_bands):
         import ee
@@ -250,7 +368,8 @@ class _LandsatS2Base(Product):
         optical = image.select(src_bands, COMMON_BANDS)
         if self.resample:
             optical = optical.resample(self.resample)  # masks stay nearest-neighbour
-        optical = (optical.multiply(0.0000275).add(-0.2)
+        # toFloat: one band type for Landsat and S2, so the merged stack can be reduced
+        optical = (optical.multiply(0.0000275).add(-0.2).toFloat()
                    .updateMask(clear).updateMask(unsaturated))
         return ee.Image(optical.copyProperties(image, ["system:time_start"]))
 
@@ -260,18 +379,19 @@ class _LandsatS2Base(Product):
         clear = image.select("cs_cdf").gte(self.s2_cs_threshold)
         bad_scl = [0, 1] + ([11] if self.mask_snow else [])  # no data, defective, snow
         scl_ok = image.select("SCL").remap(bad_scl, [0] * len(bad_scl), 1)
-        names = S2_BANDS if self.s2_only else COMMON_BANDS
-        band_map = dict(S2_BAND_MAP) if self.s2_only else {**S2_BAND_MAP, "nir": self.s2_nir}
-        optical = image.select([band_map[b] for b in names], names)
+        names, src_bands = self._s2_names_and_sources()
+        optical = image.select(src_bands, names)
         if self.resample:
             optical = optical.resample(self.resample)
-        optical = optical.divide(10000).updateMask(clear).updateMask(scl_ok)
+        optical = optical.divide(10000).toFloat().updateMask(clear).updateMask(scl_ok)
         return ee.Image(optical.copyProperties(image, ["system:time_start"]))
 
     def collection(self, region):
         """Masked, scaled, merged image collection (bands = ``self.bands``)."""
         import ee
 
+        if self.hls:
+            return self._hls_collection(region)
         cols = []
         for key in self.landsat_keys:
             src_bands = LANDSAT_COLLECTIONS[key][1]
@@ -290,6 +410,21 @@ class _LandsatS2Base(Product):
             merged = merged.merge(c)
         return merged.select(self.bands)
 
+    def _hls_collection(self, region):
+        """HLSL30 + HLSS30, Fmask-masked (no Cloud Score+: HLS has its own grid)."""
+        cols = []
+        if self.landsat_keys:
+            cols.append(self._raw_landsat_all(region)
+                        .map(lambda img: self._prep_hls(img, _HLS_L30_BANDS, COMMON_BANDS)))
+        if self.s2_platforms is not None:
+            names, src = self._s2_names_and_sources()
+            cols.append(self._raw_s2(region)
+                        .map(lambda img: self._prep_hls(img, src, names)))
+        merged = cols[0]
+        for c in cols[1:]:
+            merged = merged.merge(c)
+        return merged.select(self.bands)
+
     def scene_counts(self, region) -> dict:
         """{sensor: number of scenes intersecting ``region`` in the period}."""
         import ee
@@ -299,9 +434,17 @@ class _LandsatS2Base(Product):
             info["landsat"] = ee.Dictionary.fromLists(
                 self.landsat_keys, [self._raw_landsat(k, region).size() for k in self.landsat_keys])
         if self.s2_platforms is not None:
-            info["s2"] = self._raw_s2(region).aggregate_histogram("SPACECRAFT_NAME")
+            if self.hls:
+                info["s2"] = (self._raw_s2(region).map(self._hls_s2_platform)
+                              .aggregate_histogram("eetool_platform"))
+            else:
+                info["s2"] = self._raw_s2(region).aggregate_histogram("SPACECRAFT_NAME")
         info = ee.Dictionary(info).getInfo()
-        return {**info.get("landsat", {}), **info.get("s2", {})}
+        s2 = info.get("s2", {})
+        if self.hls:  # 'S2A' -> 'Sentinel-2A', as SPACECRAFT_NAME reads
+            s2 = {(f"Sentinel-2{k[-1]}" if re.fullmatch(r"S2[A-Z]", k) else k): v
+                  for k, v in s2.items()}
+        return {**info.get("landsat", {}), **s2}
 
     def prepare(self, grid, verbose=True):
         if not verbose:
@@ -421,10 +564,11 @@ class LandsatS2TE(_LandsatS2Base):
 # ---------------------------------------------------------------------------
 # Public functions
 # ---------------------------------------------------------------------------
-_COMMON_DOC = """    sensors : sequence of str
+_COMMON_DOC = """    sensors : sequence of str, optional
         Any mix of ``"L4"``, ``"L5"``, ``"L7"``, ``"L8"``, ``"L9"`` and
         Sentinel-2 platforms ``"S2A"``, ``"S2B"``, ``"S2C"``, ... (``"S2"`` = all).
-        All scenes are pooled into one stack.
+        All scenes are pooled into one stack. Default: L4-L9, or
+        ``("L8", "L9", "S2")`` with ``use_harmonized_landsat_s2=True``.
     bands : sequence of str, optional
         Sentinel-2 only: any of ``S2_BANDS`` (blue, green, red, re1, re2,
         re3, bnir, nir, swir1, swir2), default all ten. With any Landsat
@@ -443,6 +587,15 @@ _COMMON_DOC = """    sensors : sequence of str
     resample : {None, "bilinear", "bicubic"}
         Resampling of optical bands when warping scenes to the grid
         (None = nearest neighbour).
+    use_harmonized_landsat_s2 : bool
+        False (default): Landsat Collection 2 L2 and Sentinel-2 L2A as above.
+        True: NASA HLS v2.0 instead — ``NASA/HLS/HLSL30/v002`` (Landsat 8/9)
+        and ``NASA/HLS/HLSS30/v002`` (Sentinel-2), both 30 m, BRDF-normalised
+        and bandpass-adjusted to Landsat OLI, masked with the HLS ``Fmask``
+        (cloud, adjacent cloud, shadow, plus snow with ``mask_snow``).
+        Only L8 / L9 and Sentinel-2 can be selected; ``s2_cs_threshold`` is
+        not used. Sentinel-2 nir = B8A is the bandpass-adjusted band (B8 and
+        the red-edge bands are not adjusted).
     res, path_out, layout, tile_size, n_workers, max_retries, showProgress
         Options shared by every eetool function — see :func:`eetool.get`."""
 
@@ -452,13 +605,14 @@ def ee_get_landsat_s2_stm(
     start_date,
     end_date,
     percentiles: Sequence[float] = (0.5,),
-    sensors: Sequence[str] = ("L4", "L5", "L7", "L8", "L9"),
+    sensors: Sequence[str] | None = None,
     bands: Sequence[str] | None = None,
     max_scene_cloud: float | None = None,
     s2_nir: str = "B8A",
     s2_cs_threshold: float = 0.6,
     mask_snow: bool = True,
     resample: str | None = None,
+    use_harmonized_landsat_s2: bool = False,
     *,
     res: float | None = None,
     path_out=None,
@@ -472,6 +626,7 @@ def ee_get_landsat_s2_stm(
         start_date, end_date, percentiles=percentiles, sensors=sensors, bands=bands,
         max_scene_cloud=max_scene_cloud, s2_nir=s2_nir, s2_cs_threshold=s2_cs_threshold,
         mask_snow=mask_snow, resample=resample,
+        use_harmonized_landsat_s2=use_harmonized_landsat_s2,
     )
     return run(product, reference, res=res, path_out=path_out, layout=layout,
                tile_size=tile_size, n_workers=n_workers, max_retries=max_retries,
@@ -510,7 +665,7 @@ def ee_get_landsat_s2_te(
     start_date,
     end_date,
     time_step: int = 7,
-    sensors: Sequence[str] = ("L4", "L5", "L7", "L8", "L9"),
+    sensors: Sequence[str] | None = None,
     bands: Sequence[str] | None = None,
     reducer: str = "mean",
     max_scene_cloud: float | None = None,
@@ -519,6 +674,7 @@ def ee_get_landsat_s2_te(
     mask_snow: bool = True,
     resample: str | None = None,
     NoDataOut: int = DEFAULT_NODATA,
+    use_harmonized_landsat_s2: bool = False,
     *,
     res: float | None = None,
     path_out=None,
@@ -533,6 +689,7 @@ def ee_get_landsat_s2_te(
         sensors=sensors,
         bands=bands, max_scene_cloud=max_scene_cloud, s2_nir=s2_nir,
         s2_cs_threshold=s2_cs_threshold, mask_snow=mask_snow, resample=resample,
+        use_harmonized_landsat_s2=use_harmonized_landsat_s2,
     )
     return run(product, reference, res=res, path_out=path_out, layout=layout,
                tile_size=tile_size, n_workers=n_workers, max_retries=max_retries,
