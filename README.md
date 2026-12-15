@@ -46,6 +46,18 @@ paths = eetool.ee_get_landsat_s2_te("ref.gpkg", "2025-01-01", "2025-12-31", time
 
 Landsat / Sentinel-2 composite every `time_step` days. Output: int16, reflectance × 10000.
 
+| Data | Earth Engine collection |
+|---|---|
+| `"L4"` | [`LANDSAT/LT04/C02/T1_L2`](https://developers.google.com/earth-engine/datasets/catalog/LANDSAT_LT04_C02_T1_L2) |
+| `"L5"` | [`LANDSAT/LT05/C02/T1_L2`](https://developers.google.com/earth-engine/datasets/catalog/LANDSAT_LT05_C02_T1_L2) |
+| `"L7"` | [`LANDSAT/LE07/C02/T1_L2`](https://developers.google.com/earth-engine/datasets/catalog/LANDSAT_LE07_C02_T1_L2) |
+| `"L8"` | [`LANDSAT/LC08/C02/T1_L2`](https://developers.google.com/earth-engine/datasets/catalog/LANDSAT_LC08_C02_T1_L2) |
+| `"L9"` | [`LANDSAT/LC09/C02/T1_L2`](https://developers.google.com/earth-engine/datasets/catalog/LANDSAT_LC09_C02_T1_L2) |
+| `"S2"`, `"S2A"`, ... | [`COPERNICUS/S2_SR_HARMONIZED`](https://developers.google.com/earth-engine/datasets/catalog/COPERNICUS_S2_SR_HARMONIZED) |
+| S2 cloud mask | [`GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED`](https://developers.google.com/earth-engine/datasets/catalog/GOOGLE_CLOUD_SCORE_PLUS_V1_S2_HARMONIZED) |
+| `"L8"`, `"L9"` with `use_harmonized_landsat_s2=True` | [`NASA/HLS/HLSL30/v002`](https://developers.google.com/earth-engine/datasets/catalog/NASA_HLS_HLSL30_v002) |
+| `"S2"`, ... with `use_harmonized_landsat_s2=True` | [`NASA/HLS/HLSS30/v002`](https://developers.google.com/earth-engine/datasets/catalog/NASA_HLS_HLSS30_v002) |
+
 | Argument | Default | Meaning |
 |---|---|---|
 | `time_step` | `7` | Days per step; the last step stops at `end_date` |
@@ -72,6 +84,18 @@ Per-pixel percentiles over the period; one time step per percentile (`p10`, `p50
 Takes the same arguments as `ee_get_landsat_s2_te` except `time_step`, `reducer`, `NoDataOut`.
 Output: int16, reflectance × 10000, NoData = -9999.
 
+| Data | Earth Engine collection |
+|---|---|
+| `"L4"` | [`LANDSAT/LT04/C02/T1_L2`](https://developers.google.com/earth-engine/datasets/catalog/LANDSAT_LT04_C02_T1_L2) |
+| `"L5"` | [`LANDSAT/LT05/C02/T1_L2`](https://developers.google.com/earth-engine/datasets/catalog/LANDSAT_LT05_C02_T1_L2) |
+| `"L7"` | [`LANDSAT/LE07/C02/T1_L2`](https://developers.google.com/earth-engine/datasets/catalog/LANDSAT_LE07_C02_T1_L2) |
+| `"L8"` | [`LANDSAT/LC08/C02/T1_L2`](https://developers.google.com/earth-engine/datasets/catalog/LANDSAT_LC08_C02_T1_L2) |
+| `"L9"` | [`LANDSAT/LC09/C02/T1_L2`](https://developers.google.com/earth-engine/datasets/catalog/LANDSAT_LC09_C02_T1_L2) |
+| `"S2"`, `"S2A"`, ... | [`COPERNICUS/S2_SR_HARMONIZED`](https://developers.google.com/earth-engine/datasets/catalog/COPERNICUS_S2_SR_HARMONIZED) |
+| S2 cloud mask | [`GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED`](https://developers.google.com/earth-engine/datasets/catalog/GOOGLE_CLOUD_SCORE_PLUS_V1_S2_HARMONIZED) |
+| `"L8"`, `"L9"` with `use_harmonized_landsat_s2=True` | [`NASA/HLS/HLSL30/v002`](https://developers.google.com/earth-engine/datasets/catalog/NASA_HLS_HLSL30_v002) |
+| `"S2"`, ... with `use_harmonized_landsat_s2=True` | [`NASA/HLS/HLSS30/v002`](https://developers.google.com/earth-engine/datasets/catalog/NASA_HLS_HLSS30_v002) |
+
 | Argument | Default | Meaning |
 |---|---|---|
 | `percentiles` | `(0.5,)` | Fractions 0..1 |
@@ -85,6 +109,10 @@ stm.times   # ['p10', 'p50', 'p90']
 ## `ee_get_s1_composite`
 
 Sentinel-1 GRD backscatter every `time_step` days. Output: uint16 (`decode()` gives dB), NoData = 65535.
+
+| Data | Earth Engine collection |
+|---|---|
+| Sentinel-1 GRD, IW mode | [`COPERNICUS/S1_GRD`](https://developers.google.com/earth-engine/datasets/catalog/COPERNICUS_S1_GRD) |
 
 | Argument | Default | Meaning |
 |---|---|---|
@@ -107,6 +135,10 @@ db = s1.decode()   # float32 dB, NaN = no data
 ## `ee_get_annual_embedding`
 
 Google Satellite Embedding for one year. Output: uint16 (`decode()` gives -1..1), NoData = 65535.
+
+| Data | Earth Engine collection |
+|---|---|
+| Satellite Embedding | [`GOOGLE/SATELLITE_EMBEDDING/V1/ANNUAL`](https://developers.google.com/earth-engine/datasets/catalog/GOOGLE_SATELLITE_EMBEDDING_V1_ANNUAL) |
 
 | Argument | Default | Meaning |
 |---|---|---|
