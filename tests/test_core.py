@@ -78,6 +78,33 @@ def test_periods():
     w = split_period(p, 10)
     assert len(w) == 37 and w[-1].end == date(2025, 1, 1) and w[-1].days == 6
     assert split_period(p, None) == [p]
+
+
+@pytest.mark.parametrize("step", [5, 7, 8, 10, 16, 30, 73, 365])
+def test_leap_year_has_as_many_steps_as_common_year(step):
+    common = split_period(resolve_period("20170101", "20171231"), step)
+    for year in (1988, 1996):
+        p = resolve_period(f"{year}0101", f"{year}1231")
+        leap = split_period(p, step)
+        assert len(leap) == len(common)
+        assert leap[0].start == p.start and leap[-1].end == p.end
+        assert all(a.end == b.start for a, b in zip(leap, leap[1:]))
+
+
+def test_leap_day_joins_last_step_only_when_it_is_the_leftover():
+    w = split_period(resolve_period("19880101", "19881231"), 5)
+    assert len(w) == 73 and w[-1] == (date(1988, 12, 26), date(1989, 1, 1))
+    # daily steps stay daily, and other short last steps are kept
+    assert len(split_period(resolve_period("19880101", "19881231"), 1)) == 366
+    w = split_period(resolve_period("20170101", "20171231"), 7)
+    assert len(w) == 53 and w[-1].days == 1
+    assert len(split_period(resolve_period("20240301", "20240331"), 5)) == 7
+    assert len(split_period(resolve_period("20240227", "20240229"), 5)) == 1
+    # several years: one leap day in 2015-2017
+    assert len(split_period(resolve_period("20150101", "20171231"), 5)) == 219
+
+
+def test_invalid_periods():
     with pytest.raises(ValueError):
         resolve_period("20240201", "20240131")
     with pytest.raises(ValueError):

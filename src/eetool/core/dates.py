@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from calendar import isleap
 from datetime import date, datetime, timedelta
 from typing import NamedTuple
 
@@ -46,11 +47,21 @@ def resolve_period(start_date, end_date) -> Period:
     return Period(start, last + timedelta(days=1))
 
 
+def _leap_days(period: Period) -> int:
+    """Number of 29 Februaries in the period."""
+    return sum(1 for y in range(period.start.year, period.end.year + 1)
+               if isleap(y) and period.start <= date(y, 2, 29) < period.end)
+
+
 def split_period(period: Period, time_step: int | None) -> list[Period]:
     """
     Consecutive non-overlapping steps of ``time_step`` days starting at
     ``period.start``; the last one is cut at ``period.end`` (so it may be
     shorter). ``None`` -> a single window (the whole period).
+
+    When the days left over at the end are only there because of leap days
+    (366 days in steps of 5 = 73 steps + 1 day), they are added to the last
+    step, so leap and common years give the same number of steps.
     """
     if time_step is None:
         return [period]
@@ -62,4 +73,7 @@ def split_period(period: Period, time_step: int | None) -> list[Period]:
         end = min(start + timedelta(days=time_step), period.end)
         out.append(Period(start, end))
         start = end
+    leap = _leap_days(period)
+    if len(out) > 1 and 0 < leap < time_step and period.days % time_step == leap:
+        out[-2:] = [Period(out[-2].start, period.end)]
     return out

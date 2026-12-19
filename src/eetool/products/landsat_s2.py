@@ -701,7 +701,9 @@ ee_get_landsat_s2_te.__doc__ = """
     Landsat and/or Sentinel-2 surface reflectance, one per ``time_step`` days.
 
     The period is cut into consecutive steps starting at ``start_date`` (the
-    last step is cut at ``end_date`` and may be shorter). Within each step all
+    last step is cut at ``end_date`` and may be shorter; days left over only
+    because of a leap year are added to the last step, so ``time_step=5`` gives
+    73 steps in every year). Within each step all
     clear observations are combined with ``reducer`` (default mean). Pixels
     with no clear observation in a step — clouds, shadow, snow, saturation,
     or no scene at all in that step — are NoData (``NoDataOut``, default -9999).

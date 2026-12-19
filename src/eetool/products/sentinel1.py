@@ -221,7 +221,8 @@ def ee_get_s1_composite(
     orbit : {"ASCENDING", "DESCENDING", "BOTH"}
     time_step : int or None
         Days per step (same meaning as in ``ee_get_landsat_s2_te``), starting
-        at ``start_date``; the last step is cut at ``end_date``. ``None`` =
+        at ``start_date``; the last step is cut at ``end_date``, and days left
+        over only because of a leap year are added to it. ``None`` =
         one composite over the whole period.
     reducer : {"mean", "median", "min", "max"}
     linear : bool

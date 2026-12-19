@@ -60,7 +60,7 @@ Landsat / Sentinel-2 composite every `time_step` days. Output: int16, reflectanc
 
 | Argument | Default | Meaning |
 |---|---|---|
-| `time_step` | `7` | Days per step; the last step stops at `end_date` |
+| `time_step` | `7` | Days per step; the last step stops at `end_date`. Days left over only because of a leap year join the last step, so `5` gives 73 steps every year |
 | `sensors` | `("L4", "L5", "L7", "L8", "L9")` | Any of `"L4"`, `"L5"`, `"L7"`, `"L8"`, `"L9"`, `"S2"`, `"S2A"`, `"S2B"`, `"S2C"` |
 | `bands` | all | S2 only: `blue green red re1 re2 re3 bnir nir swir1 swir2`; with Landsat: `blue green red nir swir1 swir2` |
 | `reducer` | `"mean"` | `"mean"`, `"median"`, `"min"`, `"max"` |
