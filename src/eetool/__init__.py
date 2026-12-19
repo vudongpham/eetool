@@ -36,12 +36,14 @@ from .products import (
     COMMON_BANDS,
     S2_BANDS,
     AnnualEmbedding,
+    LandsatS2Raw,
     LandsatS2STM,
     LandsatS2TE,
     S1Composite,
     dequantize_embedding,
     dequantize_s1,
     ee_get_annual_embedding,
+    ee_get_landsat_s2_raw,
     ee_get_landsat_s2_stm,
     ee_get_landsat_s2_te,
     ee_get_s1_composite,
@@ -69,8 +71,8 @@ def initialize(project: str | None = None, high_volume: bool = True, **kwargs) -
 
 __all__ = [
     "COMMON_BANDS", "DOWNLOAD_OPTIONS", "S2_BANDS", "LAYOUTS", "AnnualEmbedding", "Encoding", "Grid",
-    "LandsatS2STM", "LandsatS2TE", "Product", "RasterResult", "S1Composite", "__version__",
+    "LandsatS2Raw", "LandsatS2STM", "LandsatS2TE", "Product", "RasterResult", "S1Composite", "__version__",
     "dequantize_embedding", "dequantize_s1", "download", "get", "ee_get_annual_embedding",
-    "ee_get_landsat_s2_stm", "ee_get_landsat_s2_te", "ee_get_s1_composite", "get_product", "initialize",
+    "ee_get_landsat_s2_raw", "ee_get_landsat_s2_stm", "ee_get_landsat_s2_te", "ee_get_s1_composite", "get_product", "initialize",
     "list_products", "quantize_embedding", "read_raster", "quantize_s1", "register", "write_raster",
 ]

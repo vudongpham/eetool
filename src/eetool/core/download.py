@@ -32,6 +32,10 @@ EE_REQUEST_LIMIT = 48 * 1024 ** 2
 #: budget used to size tiles (a margin below the limit)
 MAX_REQUEST_BYTES = int(EE_REQUEST_LIMIT * 0.9)
 
+#: bands per request. Earth Engine allows 1024, but numpy refuses to load the
+#: answer above ~550 (its header grows past 10,000 characters).
+MAX_REQUEST_BANDS = 500
+
 # Error messages that will not go away by retrying.
 _NON_RETRYABLE = (
     "not found",
@@ -161,8 +165,8 @@ def run(
     per time step; ``layout="per_band"``: one file per channel).
 
     ``tile_size=None`` picks the tile side automatically: ``product.default_tile``
-    (256), shrunk so that one request (time * channel bands) fits the Earth
-    Engine limit. A tile Earth Engine still refuses as too large (request size
+    (256), shrunk so that one request (time * channel bands, at most
+    ``MAX_REQUEST_BANDS`` at a time) fits the Earth Engine limit. A tile Earth Engine still refuses as too large (request size
     or memory) is split in four and fetched again.
 
     ``showProgress=True`` prints the grid size, scene counts and a progress
@@ -175,14 +179,18 @@ def run(
         res = product.default_res
     grid = resolve_grid(reference, res)
 
+    product.discover(grid)
     times, channels = list(product.times), list(product.channels)
+    time_info = product.time_info
     n_t, n_c = len(times), len(channels)
     n_bands = n_t * n_c
     if n_bands == 0:
         raise ValueError(f"{product!r} has no output bands")
     band_ids = [f"b{i:04d}" for i in range(n_bands)]
     itemsize = np.dtype(product.encoding.dtype).itemsize
-    tile_size = choose_tile_size(tile_size, product.default_tile, n_bands, itemsize)
+    # more bands than one request can hold: several requests per tile
+    chunks = [band_ids[i:i + MAX_REQUEST_BANDS] for i in range(0, n_bands, MAX_REQUEST_BANDS)]
+    tile_size = choose_tile_size(tile_size, product.default_tile, len(chunks[0]), itemsize)
     tiles = grid.tiles(tile_size)
 
     if showProgress:
@@ -200,7 +208,9 @@ def run(
         """(time * channel, h, w); a tile Earth Engine finds too large is split."""
         image = product.request_image(grid, tile, band_ids)
         try:
-            return fetch_pixels(image, band_ids, grid.tile_grid_request(tile), max_retries)
+            parts = [fetch_pixels(image, ids, grid.tile_grid_request(tile), max_retries)
+                     for ids in chunks]
+            return parts[0] if len(parts) == 1 else np.concatenate(parts)
         except Exception as exc:
             if not _is_too_large(exc) or tile.height * tile.width == 1:
                 raise
@@ -242,10 +252,11 @@ def run(
                       dtype=product.encoding.dtype)
         for t, data in iterate():
             out[:, t.row:t.row + t.height, t.col:t.col + t.width, :] = data
-        return RasterResult(out, times, channels, grid, product.encoding, product.name, tags)
+        return RasterResult(out, times, channels, grid, product.encoding, product.name, tags,
+                            time_info)
 
     with RasterWriter(path_out, grid, times, channels, product.encoding, tags,
-                      layout=layout) as writer:
+                      layout=layout, time_info=time_info) as writer:
         for t, data in iterate():
             writer.write(t.row, t.col, data)
         paths = writer.close()

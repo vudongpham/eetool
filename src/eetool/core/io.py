@@ -31,6 +31,8 @@ from .encoding import Encoding
 from .grid import Grid
 
 LAYOUTS = ("stack", "per_time", "per_band")
+#: optional per-time labels (``time_info``), stored as JSON tags ``eetool_<key>``
+TIME_INFO_KEYS = ("dates", "sensors")
 
 
 def geotiff_profile(grid: Grid, count: int, encoding: Encoding, **overrides) -> dict:
@@ -46,7 +48,8 @@ def geotiff_profile(grid: Grid, count: int, encoding: Encoding, **overrides) -> 
         "nodata": encoding.nodata,
         "compress": "deflate",
         "predictor": 3 if encoding.dtype == "float32" else 2,
-        "interleave": "pixel",
+        # one layer per band: empty dates (all NoData) compress to almost nothing
+        "interleave": "band",
         "BIGTIFF": "IF_SAFER",
     }
     if block:
@@ -99,7 +102,9 @@ class RasterWriter:
     """
 
     def __init__(self, path, grid: Grid, times, channels, encoding: Encoding,
-                 tags: dict | None = None, layout: str = "stack", **profile_overrides):
+                 tags: dict | None = None, layout: str = "stack",
+                 time_info: dict | None = None, **profile_overrides):
+        time_info = {k: list(v) for k, v in (time_info or {}).items()}
         self.paths = output_paths(path, times, layout, channels)
         self.layout = layout
         self.encoding = encoding
@@ -107,7 +112,8 @@ class RasterWriter:
         base_tags = {**encoding_tags(encoding),
                      **{k: str(v) for k, v in (tags or {}).items()},
                      "eetool_channels": json.dumps(list(channels)),
-                     "eetool_layout": layout}
+                     "eetool_layout": layout,
+                     **{f"eetool_{k}": json.dumps(v) for k, v in time_info.items()}}
         self._tmp = [p.with_name(p.name + ".part") for p in self.paths]
         self._dst = []
         try:
@@ -117,9 +123,11 @@ class RasterWriter:
                            {**base_tags, "eetool_times": json.dumps(list(times))},
                            profile_overrides)
             elif layout == "per_time":
-                for tmp, t in zip(self._tmp, times):
+                for i, (tmp, t) in enumerate(zip(self._tmp, times)):
                     self._open(tmp, grid, channels,
-                               {**base_tags, "eetool_times": json.dumps([t])},
+                               {**base_tags, "eetool_times": json.dumps([t]),
+                                **{f"eetool_{k}": json.dumps([v[i]])
+                                   for k, v in time_info.items()}},
                                profile_overrides)
             else:  # per_band
                 for tmp, c in zip(self._tmp, channels):
@@ -180,7 +188,8 @@ class RasterWriter:
 
 
 def write_raster(path, data: np.ndarray, grid: Grid, times, channels, encoding: Encoding,
-                 tags: dict | None = None, layout: str = "stack", **profile_overrides):
+                 tags: dict | None = None, layout: str = "stack",
+                 time_info: dict | None = None, **profile_overrides):
     """
     Write a (time, height, width, channel) array on ``grid``.
     Returns the path (``"stack"``) or the list of paths (``"per_time"``,
@@ -192,7 +201,7 @@ def write_raster(path, data: np.ndarray, grid: Grid, times, channels, encoding: 
         raise ValueError(f"array shape {data.shape} does not match (time, H, W, channel) "
                          f"{expected}")
     with RasterWriter(path, grid, times, channels, encoding, tags, layout,
-                      **profile_overrides) as w:
+                      time_info, **profile_overrides) as w:
         w.write(0, 0, data)
         paths = w.close()
     return paths[0] if layout == "stack" else paths
@@ -218,13 +227,15 @@ def _read_one(path):
         else:  # any GeoTIFF: one time step, bands as channels
             channels = [d or f"b{i + 1}" for i, d in enumerate(src.descriptions)]
             times = ["0"]
+        time_info = {k: json.loads(tags[f"eetool_{k}"]) for k in TIME_INFO_KEYS
+                     if f"eetool_{k}" in tags}
     n_t, n_c = len(times), len(channels)
     if arr.shape[0] != n_t * n_c:
         raise ValueError(f"{path}: {arr.shape[0]} bands but {n_t} times x {n_c} channels")
     data = arr.reshape(n_t, n_c, *arr.shape[1:]).transpose(0, 2, 3, 1)
     meta = {k: v for k, v in tags.items()
             if not k.startswith("eetool_") or k == "eetool_product"}
-    return np.ascontiguousarray(data), times, channels, grid, encoding, meta
+    return np.ascontiguousarray(data), times, channels, grid, encoding, meta, time_info
 
 
 def read_raster(path):
@@ -242,14 +253,16 @@ def read_raster(path):
     if not paths:
         raise ValueError("No file given")
     parts = [_read_one(p) for p in paths]
-    data, times, channels, grid, encoding, meta = parts[0]
-    for d, t, c, g, e, _ in parts[1:]:
+    data, times, channels, grid, encoding, meta, time_info = parts[0]
+    for _, _, _, g, e, _, _ in parts[1:]:
         if g != grid or e != encoding:
             raise ValueError("Files differ in grid or encoding")
     if len(parts) > 1:
         if all(p[2] == channels for p in parts):        # per_time files
             data = np.concatenate([p[0] for p in parts], axis=0)
             times = [t for p in parts for t in p[1]]
+            time_info = {k: [v for p in parts for v in p[6][k]] for k in time_info
+                         if all(k in p[6] for p in parts)}
         elif all(p[1] == times for p in parts):         # per_band files
             data = np.concatenate([p[0] for p in parts], axis=3)
             channels = [c for p in parts for c in p[2]]
@@ -258,4 +271,4 @@ def read_raster(path):
                              "nor their times (per_band)")
     meta = {k: v for k, v in meta.items() if k != "eetool_product"}
     product = parts[0][5].get("eetool_product", "")
-    return RasterResult(data, times, channels, grid, encoding, product, meta)
+    return RasterResult(data, times, channels, grid, encoding, product, meta, time_info)

@@ -237,3 +237,129 @@ def test_s1_readme_db_conversions(tmp_path, ref_tif):
             eetool.read_raster(path).decode()[0, ..., 0]]
     for db in ways:
         assert np.allclose(db, db_true, atol=0.001, equal_nan=True)
+
+
+# --- raw scenes --------------------------------------------------------------
+HLS_ROWS = [  # (source, system:index, time in ms, platform), not in order
+    ("S2", "T10SFG_20170130T185621", 1485802581000, "S2A"),
+    ("L8", "T10SFG_20170105T184616", 1483641976000, "L8"),
+    ("L8", "T10SFH_20170105T184552", 1483641952000, "L8"),
+    ("S2", "T10SFG_20170130T185622", 1485802582000, "S2A"),
+    ("S2", "T10SFG_20170201T185622", 1485975382000, "S2?"),
+]
+RAW_TIMES = ["20170105_L8_T10SFH", "20170105_L8_T10SFG", "20170130_S2A_T10SFG",
+             "20170130_S2A_T10SFG_2", "20170201_S2_T10SFG"]
+
+
+def test_raw_scene_labels():
+    from eetool import LandsatS2Raw
+
+    p = LandsatS2Raw("20170101", "20171231", sensors=["L8", "S2"],
+                     use_harmonized_landsat_s2=True)
+    p._set_scenes(HLS_ROWS)
+    assert p.times == RAW_TIMES                       # unique, in order of acquisition
+    assert p.time_info == {"dates": ["20170105"] * 2 + ["20170130"] * 2 + ["20170201"],
+                           "sensors": ["L8", "L8", "S2A", "S2A", "S2"]}
+    with pytest.warns(UserWarning):
+        p = LandsatS2Raw("20170101", "20171231", sensors=["L7", "S2"])
+    p._set_scenes([("S2", "20170110T185742_20170110T190341_T10SFG", 1484075000000, "Sentinel-2A"),
+                   ("L7", "LE07_043034_20170106", 1483727000000, "L7")])
+    assert p.times == ["20170106_L7_043034", "20170110_S2A_T10SFG"]
+
+
+def _fake_raw(monkeypatch):
+    import ee
+    import numpy as np
+
+    from eetool import LandsatS2Raw
+
+    monkeypatch.setattr(LandsatS2Raw, "discover", lambda self, grid: self._set_scenes(HLS_ROWS))
+    monkeypatch.setattr(LandsatS2Raw, "request_image", lambda self, g, t, ids: None)
+
+    def compute(request):
+        d = request["grid"]["dimensions"]
+        out = np.empty((d["height"], d["width"]), dtype=[(b, "i2") for b in request["bandIds"]])
+        for b in request["bandIds"]:
+            out[b] = int(b[1:])
+        return out
+
+    monkeypatch.setattr(ee.data, "computePixels", compute)
+
+
+def test_raw_dates_and_sensors_with_rasterio(ref_tif, tmp_path, monkeypatch):
+    """The README recipes: dates and sensors from the tags, for every layout."""
+    import json
+
+    import numpy as np
+    import rasterio
+
+    import eetool
+
+    _fake_raw(monkeypatch)
+    args = dict(start_date="20170101", end_date="20171231", sensors=["L8", "S2"],
+                bands=["red", "nir"], use_harmonized_landsat_s2=True)
+    dates = ["20170105", "20170105", "20170130", "20170130", "20170201"]
+    sensors = ["L8", "L8", "S2A", "S2A", "S2"]
+    raw = eetool.ee_get_landsat_s2_raw(ref_tif, **args)
+    assert raw.shape == (5, 70, 100, 2) and raw.dates == dates and raw.sensors == sensors
+    assert raw.data[:, 0, 0, 1].tolist() == [1, 3, 5, 7, 9]
+    sub = raw.sel(time=[0, 4])
+    assert sub.dates == ["20170105", "20170201"] and sub.sensors == ["L8", "S2"]
+
+    def lists(src):
+        return json.loads(src.tags()["eetool_dates"]), json.loads(src.tags()["eetool_sensors"])
+
+    per_band = eetool.ee_get_landsat_s2_raw(ref_tif, **args, path_out=tmp_path / "raw.tif",
+                                            layout="per_band")
+    with rasterio.open(per_band[1]) as src:
+        assert src.descriptions == tuple(RAW_TIMES) and lists(src) == (dates, sensors)
+        keep = np.flatnonzero(np.array(sensors) == "S2A") + 1
+        assert src.read(keep.tolist())[:, 0, 0].tolist() == [5, 7]
+
+    stack = eetool.ee_get_landsat_s2_raw(ref_tif, **args, path_out=tmp_path / "raw.tif")
+    with rasterio.open(stack) as src:
+        assert src.descriptions[1] == "nir_20170105_L8_T10SFH" and lists(src) == (dates, sensors)
+        channels = json.loads(src.tags()["eetool_channels"])
+        data = src.read().reshape(len(dates), len(channels), src.height, src.width)
+        assert np.array_equal(np.moveaxis(data, 1, -1), raw.data)
+
+    per_time = raw.to_raster(tmp_path / "t.tif", layout="per_time")
+    assert len(set(per_time)) == 5 and per_time[3].endswith("t_20170130_S2A_T10SFG_2.tif")
+    with rasterio.open(per_time[2]) as src:
+        assert lists(src) == (["20170130"], ["S2A"])
+
+    for paths in (per_band, stack, per_time):
+        back = eetool.read_raster(paths)
+        assert np.array_equal(back.data, raw.data)
+        assert (back.dates, back.sensors, back.times) == (dates, sensors, RAW_TIMES)
+
+
+def test_composites_have_no_dates_or_sensors(ref_tif):
+    import eetool
+
+    res = eetool.read_raster(ref_tif)
+    assert res.dates is None and res.sensors is None
+
+
+def test_many_bands_are_split_into_several_requests(ref_tif, monkeypatch):
+    """numpy cannot load an Earth Engine answer with more than ~550 bands."""
+    import ee
+    import numpy as np
+
+    import eetool
+
+    sizes = []
+    monkeypatch.setattr(LandsatS2TE, "request_image", lambda self, g, t, ids: None)
+
+    def compute(request):
+        d, ids = request["grid"]["dimensions"], request["bandIds"]
+        sizes.append(len(ids))
+        out = np.empty((d["height"], d["width"]), dtype=[(b, "i2") for b in ids])
+        for b in ids:
+            out[b] = int(b[1:])
+        return out
+
+    monkeypatch.setattr(ee.data, "computePixels", compute)
+    res = eetool.ee_get_landsat_s2_te(ref_tif, "20170101", "20171231", time_step=5, sensors="S2")
+    assert sizes == [500, 230]
+    assert np.array_equal(res.data[:, 0, 0].ravel(), np.arange(730))

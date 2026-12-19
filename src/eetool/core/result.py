@@ -32,12 +32,18 @@ class RasterResult:
     encoding: Encoding
     product: str = ""
     tags: dict = field(default_factory=dict)
+    #: extra labels of the time axis, one list entry per time step
+    time_info: dict = field(default_factory=dict)
 
     def __post_init__(self):
         self.times, self.channels = list(self.times), list(self.channels)
         expected = (len(self.times), self.grid.height, self.grid.width, len(self.channels))
         if self.data.shape != expected:
             raise ValueError(f"data shape {self.data.shape} != (time, H, W, channel) {expected}")
+        for k, v in self.time_info.items():
+            if len(v) != len(self.times):
+                raise ValueError(f"time_info[{k!r}] has {len(v)} entries for "
+                                 f"{len(self.times)} time step(s)")
 
     # array-like behaviour ------------------------------------------------
     def __array__(self, dtype=None, copy=None):
@@ -56,6 +62,16 @@ class RasterResult:
     @property
     def dtype(self):
         return self.data.dtype
+
+    @property
+    def dates(self) -> list[str] | None:
+        """Acquisition date (``"YYYYMMDD"``) of every image; ``None`` for composites."""
+        return self.time_info.get("dates")
+
+    @property
+    def sensors(self) -> list[str] | None:
+        """Sensor (``"L8"``, ``"S2A"``, ...) of every image; ``None`` for composites."""
+        return self.time_info.get("sensors")
 
     @property
     def nodata(self):
@@ -108,7 +124,8 @@ class RasterResult:
         ci = self._index(self.channels, channel, "channel")
         data = self.data[ti][..., ci]
         return RasterResult(data, [self.times[i] for i in ti], [self.channels[i] for i in ci],
-                            self.grid, self.encoding, self.product, dict(self.tags))
+                            self.grid, self.encoding, self.product, dict(self.tags),
+                            {k: [v[i] for i in ti] for k, v in self.time_info.items()})
 
     def to_bands(self) -> np.ndarray:
         """(time * channel, H, W) band stack in time-major order (rasterio layout)."""
@@ -128,7 +145,7 @@ class RasterResult:
         """
         return write_raster(path_out, self.data, self.grid, self.times, self.channels,
                             self.encoding, {"eetool_product": self.product, **self.tags},
-                            layout=layout)
+                            layout=layout, time_info=self.time_info)
 
     def to_xarray(self, decode: bool = False):
         """``xarray.DataArray`` with dims (time, y, x, channel); needs xarray."""
@@ -145,7 +162,8 @@ class RasterResult:
                          add_offset=self.encoding.offset)
         return xr.DataArray(data, dims=("time", "y", "x", "channel"),
                             coords={"time": self.times, "y": y, "x": x,
-                                    "channel": self.channels},
+                                    "channel": self.channels,
+                                    **{k: ("time", v) for k, v in self.time_info.items()}},
                             name=self.product or "eetool", attrs=attrs)
 
     def __repr__(self) -> str:

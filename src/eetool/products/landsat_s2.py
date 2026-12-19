@@ -5,6 +5,7 @@ Cloud-masked Landsat 4/5/7/8/9 Collection 2 Level-2 and/or Sentinel-2 L2A
 - ``LandsatS2STM``: spectral-temporal metrics (per-pixel percentiles over the
   whole period).
 - ``LandsatS2TE``: temporal encoding (one composite per ``time_step`` days).
+- ``LandsatS2Raw``: every scene on its own, with its date and sensor.
 
 Storage: reflectance * 10000 as int16, NoData = -9999.
 """
@@ -13,7 +14,7 @@ from __future__ import annotations
 
 import re
 import warnings
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Sequence
 
 import numpy as np
@@ -561,6 +562,125 @@ class LandsatS2TE(_LandsatS2Base):
                   f"{last.end - timedelta(days=1)} ({last.days} day(s))")
 
 
+@register
+class LandsatS2Raw(_LandsatS2Base):
+    """
+    Every Landsat and/or Sentinel-2 scene that touches the grid, masked and
+    scaled like :class:`LandsatS2TE` but not composited. Nothing is merged or
+    dropped: scenes of one overpass stay separate, and a scene without any
+    clear pixel is all NoData.
+    """
+
+    name = "landsat_s2_raw"
+
+    def __init__(self, start_date, end_date, NoDataOut: int = DEFAULT_NODATA, **kwargs):
+        super().__init__(start_date, end_date, **kwargs)
+        self.encoding = reflectance_encoding(NoDataOut)
+        self.scenes: list[dict] = []  # filled by discover()
+
+    # -- scene list --------------------------------------------------------
+    def _sources(self, region):
+        """(source, ee.ImageCollection whose images have ``eetool_platform``)."""
+        import ee
+
+        out = [(key, self._raw_landsat(key, region).map(
+            lambda im, k=key: im.set("eetool_platform", k))) for key in self.landsat_keys]
+        if self.s2_platforms is not None:
+            s2 = self._raw_s2(region)
+            if self.hls:
+                s2 = s2.map(self._hls_s2_platform)
+            else:  # as in collection(): only scenes with a Cloud Score+ image
+                s2 = (s2.linkCollection(ee.ImageCollection(S2_CLOUD_SCORE), ["cs_cdf"])
+                      .filter(ee.Filter.listContains("system:band_names", "cs_cdf"))
+                      .map(lambda im: im.set("eetool_platform", im.get("SPACECRAFT_NAME"))))
+            out.append(("S2", s2))
+        return out
+
+    def discover(self, grid):
+        import ee
+
+        sources = self._sources(grid.ee_geometry())
+        props = ("system:index", "system:time_start", "eetool_platform")
+        info = ee.List([ee.List([c.aggregate_array(p) for p in props])
+                        for _, c in sources]).getInfo()
+        self._set_scenes([(src, *row) for (src, _), cols in zip(sources, info)
+                          for row in zip(*cols)])
+        if not self.scenes:
+            raise ValueError(f"No scenes of the selected sensors in {self.period.start} .. "
+                             f"{self.period.end - timedelta(days=1)} for this area.")
+
+    def _set_scenes(self, rows):
+        """``rows``: (source, system:index, time in ms, platform), in any order."""
+        scenes = []
+        for source, index, ms, platform in rows:
+            day = (datetime(1970, 1, 1) + timedelta(milliseconds=ms)).strftime("%Y%m%d")
+            if source == "S2":  # 'Sentinel-2A' / 'S2A'; 'S2?' = platform unknown
+                sensor = "S2" if platform.endswith("?") else f"S2{platform[-1]}"
+            else:
+                sensor = source
+            parts = index.split("_")
+            if self.hls:             # T10SFG_20170105T184616
+                tile = parts[0]
+            elif source == "S2":     # 20170110T185742_20170110T190341_T10SFG
+                tile = parts[-1]
+            else:                    # LC08_044033_20170105 (WRS path + row)
+                tile = parts[1]
+            scenes.append({"source": source, "index": index, "ms": ms, "date": day,
+                           "sensor": sensor, "label": f"{day}_{sensor}_{tile}"})
+        scenes.sort(key=lambda s: (s["ms"], s["sensor"], s["index"]))
+        seen = {}
+        for s in scenes:  # same date, sensor and tile twice: number the repeats
+            n = seen[s["label"]] = seen.get(s["label"], 0) + 1
+            if n > 1:
+                s["label"] += f"_{n}"
+        self.scenes = scenes
+
+    # -- axes --------------------------------------------------------------
+    @property
+    def times(self) -> list[str]:
+        """``"<date>_<sensor>_<tile>"`` of every scene, in order of acquisition."""
+        return [s["label"] for s in self.scenes]
+
+    @property
+    def time_info(self) -> dict:
+        return {"dates": [s["date"] for s in self.scenes],
+                "sensors": [s["sensor"] for s in self.scenes]}
+
+    @property
+    def channels(self) -> list[str]:
+        return list(self.bands)
+
+    def metadata(self) -> dict:
+        # "sensors" is the per-image list here; keep the request under another name
+        meta = super().metadata()
+        return {"sensors_requested": meta.pop("sensors"), **meta, "n_images": len(self.scenes)}
+
+    # -- pixels ------------------------------------------------------------
+    def _scene_image(self, scene):
+        """Masked, scaled image of one scene (bands = ``self.bands``)."""
+        import ee
+
+        source, index = scene["source"], scene["index"]
+        if self.hls and source == "S2":
+            names, src = self._s2_names_and_sources()
+            img = self._prep_hls(ee.Image(f"{HLS_S30_COLLECTION}/{index}"), src, names)
+        elif self.hls:
+            img = self._prep_hls(ee.Image(f"{HLS_L30_COLLECTION}/{index}"),
+                                 _HLS_L30_BANDS, COMMON_BANDS)
+        elif source == "S2":
+            cs = ee.Image(f"{S2_CLOUD_SCORE}/{index}").select("cs_cdf")
+            img = self._prep_s2(ee.Image(f"{S2_COLLECTION}/{index}").addBands(cs))
+        else:
+            collection, src = LANDSAT_COLLECTIONS[source]
+            img = self._prep_landsat(ee.Image(f"{collection}/{index}"), src)
+        return img.select(self.bands, [f"{b}_{scene['label']}" for b in self.bands])
+
+    def build_image(self, region):
+        import ee
+
+        return ee.Image.cat([self._scene_image(s) for s in self.scenes])
+
+
 # ---------------------------------------------------------------------------
 # Public functions
 # ---------------------------------------------------------------------------
@@ -734,4 +854,70 @@ ee_get_landsat_s2_te.__doc__ = """
         shape (n_steps, H, W, n_bands), int16 = reflectance * 10000,
         NoData = ``NoDataOut`` (``result.nodata``); ``result.times`` = first day of each step,
         ``result.channels`` = bands. Otherwise the GeoTIFF path(s).
+"""
+
+
+def ee_get_landsat_s2_raw(
+    reference: GridLike,
+    start_date,
+    end_date,
+    sensors: Sequence[str] | None = None,
+    bands: Sequence[str] | None = None,
+    max_scene_cloud: float | None = None,
+    s2_nir: str = "B8A",
+    s2_cs_threshold: float = 0.6,
+    mask_snow: bool = True,
+    resample: str | None = None,
+    NoDataOut: int = DEFAULT_NODATA,
+    use_harmonized_landsat_s2: bool = False,
+    *,
+    res: float | None = None,
+    path_out=None,
+    layout: str = "stack",
+    tile_size: int | None = None,
+    n_workers: int = 4,
+    max_retries: int = 5,
+    showProgress: bool = False,
+):
+    product = LandsatS2Raw(
+        start_date, end_date, NoDataOut=NoDataOut, sensors=sensors, bands=bands,
+        max_scene_cloud=max_scene_cloud, s2_nir=s2_nir, s2_cs_threshold=s2_cs_threshold,
+        mask_snow=mask_snow, resample=resample,
+        use_harmonized_landsat_s2=use_harmonized_landsat_s2,
+    )
+    return run(product, reference, res=res, path_out=path_out, layout=layout,
+               tile_size=tile_size, n_workers=n_workers, max_retries=max_retries,
+               showProgress=showProgress)
+
+
+ee_get_landsat_s2_raw.__doc__ = """
+    Every Landsat and/or Sentinel-2 scene that touches the reference, scaled
+    and cloud-masked exactly as in :func:`ee_get_landsat_s2_te` but not
+    composited, with the date and sensor of each image.
+
+    No scene is merged or dropped: an overpass that covers the area with two
+    scenes gives two images with the same date and sensor, and a scene
+    without any clear pixel is all NoData. The number of images therefore
+    depends on the area and the period.
+
+    Parameters
+    ----------
+    reference : str | Path | GeoDataFrame | eetool.Grid
+        Defines the output grid, see :func:`ee_get_landsat_s2_te`.
+    start_date, end_date : str | datetime.date
+        First and last day, BOTH INCLUSIVE: ``"20150101"`` / ``"2015-12-31"``.
+    NoDataOut : int
+        Value written where there is no data (default -9999).
+""" + _COMMON_DOC + """
+
+    Returns
+    -------
+    RasterResult | str | list[str]
+        ``path_out is None`` -> :class:`eetool.RasterResult` with ``data`` of
+        shape (n_images, H, W, n_bands), int16 = reflectance * 10000, in order
+        of acquisition; ``result.dates`` = ``["YYYYMMDD", ...]``,
+        ``result.sensors`` = ``["L8", "S2A", ...]``, ``result.times`` = unique
+        labels ``"<date>_<sensor>_<tile>"`` (tile = MGRS tile, or WRS path and
+        row). Otherwise the GeoTIFF path(s); the lists are stored in the tags
+        ``eetool_dates`` and ``eetool_sensors``.
 """

@@ -112,3 +112,23 @@ def test_invalid_periods():
     with pytest.raises(ValueError):
         resolve_period("20240101", None)
 
+
+
+# --- file storage -------------------------------------------------------------
+@pytest.mark.parametrize("layout", ["stack", "per_time", "per_band"])
+def test_files_are_deflate_band_interleaved_and_lossless(tmp_path, layout):
+    import rasterio
+
+    from eetool import read_raster
+    from eetool.core.io import write_raster
+
+    grid = Grid.from_bounds((500000, 4990000, 509000, 4999000), "EPSG:32633", 30)
+    data = np.random.default_rng(0).integers(0, 10000, (3, 300, 300, 2)).astype("int16")
+    data[1] = -9999  # a date without any data
+    paths = write_raster(tmp_path / "a.tif", data, grid, ["t0", "t1", "t2"], ["red", "nir"],
+                         Encoding.scaled(10000, "int16", -9999), layout=layout)
+    for p in [paths] if layout == "stack" else paths:
+        with rasterio.open(p) as src:
+            assert src.profile["compress"] == "deflate"
+            assert src.profile["interleave"] == "band"
+    assert np.array_equal(read_raster(paths).data, data)

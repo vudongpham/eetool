@@ -85,6 +85,16 @@ class Product(ABC):
     # ------------------------------------------------------------------ #
     # Optional hooks
     # ------------------------------------------------------------------ #
+    def discover(self, grid: Grid) -> None:
+        """Called first. For products whose time axis depends on the data: query
+        Earth Engine here, so that ``times`` is known afterwards."""
+
+    @property
+    def time_info(self) -> dict[str, list[str]]:
+        """Extra labels of the time axis, e.g. ``{"dates": [...], "sensors": [...]}``;
+        each list has one entry per time step."""
+        return {}
+
     def prepare(self, grid: Grid, verbose: bool = True) -> None:
         """Called once before downloading (validation, scene counts, ...)."""
 

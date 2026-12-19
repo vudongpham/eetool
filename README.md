@@ -24,7 +24,7 @@ All `ee_get_*` functions take these.
 | `res` | `None` | Pixel size in CRS units; `None` = 30 (Landsat/S2), 10 (S1, embedding) |
 | `path_out` | `None` | `None` = return a `RasterResult`; a path = write GeoTIFF(s), return path(s) |
 | `layout` | `"stack"` | With `path_out`, see below |
-| `tile_size` | `None` | Pixels per tile side per request; `None` = auto (256, smaller when there are many bands, so a request stays under the Earth Engine limit). A tile that is still too large is split automatically |
+| `tile_size` | `None` | Pixels per tile side per request; `None` = auto (256, smaller when there are many bands, so a request stays under the Earth Engine limit; above 500 bands a tile takes several requests). A tile that is still too large is split automatically |
 | `n_workers` | `4` | Tiles requested in parallel (Earth Engine allows 40 requests per project) |
 | `max_retries` | `5` | Retries per tile |
 | `showProgress` | `False` | Print grid size, scene counts and a progress bar |
@@ -77,6 +77,85 @@ te = eetool.ee_get_landsat_s2_te("ref.gpkg", "2025-01-01", "2025-12-31", time_st
                                  sensors=["S2"], bands=["red", "nir"])
 te.shape    # (13, H, W, 2)
 ```
+
+## `ee_get_landsat_s2_raw`
+
+Every Landsat / Sentinel-2 scene on its own, with its date and sensor. Same collections, scaling,
+masking and arguments as `ee_get_landsat_s2_te`, except `time_step` and `reducer`.
+Output: int16, reflectance × 10000.
+
+```python
+raw = eetool.ee_get_landsat_s2_raw("ref.tif", "2017-01-01", "2017-12-31",
+                                   sensors=["L8", "S2"], use_harmonized_landsat_s2=True)
+raw.data      # (n_images, H, W, n_bands)
+raw.dates     # ['20170105', '20170105', '20170114', ...]
+raw.sensors   # ['L8', 'L8', 'L8', ..., 'S2A', ...]
+raw.times     # ['20170105_L8_T10SFH', '20170105_L8_T10SFG', ...]: date_sensor_tile
+```
+
+- Images are in order of acquisition. No scene is merged or dropped: two scenes of one overpass are
+  two images with the same date and sensor, and a fully cloudy scene is all NoData.
+- The number of images differs between areas and periods.
+- `tile` is the MGRS tile (Sentinel-2, HLS) or the WRS path and row (Landsat, `044034`).
+
+| `layout` | Files | Band names |
+|---|---|---|
+| `"stack"` | `raw.tif` | `red_20170105_L8_T10SFH`, `nir_20170105_L8_T10SFH`, ... |
+| `"per_band"` | `raw_red.tif`, `raw_nir.tif`, ... | `20170105_L8_T10SFH`, ... |
+| `"per_time"` | `raw_20170105_L8_T10SFH.tif`, ... | `red`, `nir`, ... |
+
+### Read dates and sensors with rasterio
+
+Every file stores them as JSON lists in the tags `eetool_dates` and `eetool_sensors`, in image order.
+
+`layout="per_band"`: one raster band per image, so `dates[i]` and `sensors[i]` belong to `nir[i]`.
+
+```python
+import json
+import numpy as np
+import rasterio
+
+with rasterio.open("raw_nir.tif") as src:
+    nir = src.read()                                             # (n_images, H, W)
+    dates = np.array(json.loads(src.tags()["eetool_dates"]))     # ['20170105', ...]
+    sensors = np.array(json.loads(src.tags()["eetool_sensors"])) # ['L8', ...]
+    nodata = src.nodata
+
+s2a = nir[sensors == "S2A"]                                      # images of one sensor
+june = nir[(dates >= "20170601") & (dates <= "20170630")]        # images of one month
+has_data = (nir != nodata).any(axis=(1, 2))                      # drop fully masked images
+nir, dates, sensors = nir[has_data], dates[has_data], sensors[has_data]
+```
+
+Read a few images only (rasterio counts bands from 1):
+
+```python
+with rasterio.open("raw_nir.tif") as src:
+    sensors = np.array(json.loads(src.tags()["eetool_sensors"]))
+    l8 = src.read((np.flatnonzero(sensors == "L8") + 1).tolist())
+```
+
+`layout="stack"`: the bands of image 0, then the bands of image 1, ...
+
+```python
+with rasterio.open("raw.tif") as src:
+    tags = src.tags()
+    dates = np.array(json.loads(tags["eetool_dates"]))
+    sensors = np.array(json.loads(tags["eetool_sensors"]))
+    channels = json.loads(tags["eetool_channels"])               # ['blue', 'green', ...]
+    data = src.read().reshape(len(dates), len(channels), src.height, src.width)
+    data = np.moveaxis(data, 1, -1)                              # (n_images, H, W, n_bands)
+```
+
+`layout="per_time"`: each file holds one image, so each list has one entry.
+
+```python
+with rasterio.open("raw_20170105_L8_T10SFH.tif") as src:
+    date = json.loads(src.tags()["eetool_dates"])[0]             # '20170105'
+    sensor = json.loads(src.tags()["eetool_sensors"])[0]         # 'L8'
+```
+
+A copy written with only `src.profile` loses the tags; pass them on with `dst.update_tags(**src.tags())`.
 
 ## `ee_get_landsat_s2_stm`
 
@@ -155,6 +234,7 @@ emb = eetool.ee_get_annual_embedding("ref.tif", year=2024, path_out="emb_2024.ti
 |---|---|
 | `.data` | `(time, H, W, channel)` stored values |
 | `.times`, `.channels` | axis labels |
+| `.dates`, `.sensors` | date (`YYYYMMDD`) and sensor of each image (`ee_get_landsat_s2_raw` only, else `None`) |
 | `.decode()` | float32 physical values, NaN = no data |
 | `.valid()` | bool, True where there is data |
 | `.nodata`, `.crs`, `.transform` | georeferencing |
