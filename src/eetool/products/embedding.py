@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Sequence
 
-from ..core import Encoding, Product, register, run
+from ..core import Encoding, Product, check_resample, register, run
 from ..core.grid import GridLike
 
 COLLECTION = "GOOGLE/SATELLITE_EMBEDDING/V1/ANNUAL"
@@ -37,8 +37,10 @@ class AnnualEmbedding(Product):
     default_res = 10
     encoding = ENCODING
 
-    def __init__(self, year: int, bands: Sequence[str] | None = None):
+    def __init__(self, year: int, bands: Sequence[str] | None = None,
+                 resample: str | None = None):
         self.year = int(year)
+        self.resample = check_resample(resample)
         if bands is None:
             self.bands = list(EMBED_BANDS)
         else:
@@ -67,9 +69,12 @@ class AnnualEmbedding(Product):
                 .filterBounds(region))
 
     def build_image(self, region):
-        # Embedding tiles are in local UTM zones; mosaic() + computePixels warps
-        # them onto the grid with nearest neighbour (vectors are never blended).
-        return self.collection(region).mosaic().select(self.bands)
+        # Embedding tiles are in local UTM zones, which mosaic() forgets: set the
+        # resampling per tile. By default (nearest) vectors are never blended.
+        coll = self.collection(region).select(self.bands)
+        if self.resample:
+            coll = coll.map(self.resampled)
+        return coll.mosaic()
 
     def prepare(self, grid, verbose=True):
         n = self.collection(grid.ee_geometry()).size().getInfo()
@@ -86,6 +91,7 @@ def ee_get_annual_embedding(
     bands: Sequence[str] | None = None,
     *,
     res: float | None = None,
+    resample: str | None = None,
     path_out=None,
     layout: str = "stack",
     tile_size: int | None = None,
@@ -106,9 +112,11 @@ def ee_get_annual_embedding(
         Embedding year.
     bands : sequence of str, optional
         Subset of ``A00`` .. ``A63`` (default: all 64).
-    res, path_out, layout, tile_size, n_workers, max_retries, showProgress
+    res, resample, path_out, layout, tile_size, n_workers, max_retries, showProgress
         Options shared by all eetool functions (default res: 10 m);
-        see :func:`eetool.get`.
+        see :func:`eetool.get`. Any ``resample`` but ``None`` blends
+        neighbouring vectors, so they come out slightly shorter than unit
+        length; normalise them again if you need exact unit vectors.
 
     Returns
     -------
@@ -118,7 +126,7 @@ def ee_get_annual_embedding(
         for all 64 bands — stream large areas with ``path_out``).
         ``result.decode()`` -> float32 in [-1, 1]. Otherwise the GeoTIFF path(s).
     """
-    product = AnnualEmbedding(year=year, bands=bands)
+    product = AnnualEmbedding(year=year, bands=bands, resample=resample)
     return run(product, reference, res=res, path_out=path_out, layout=layout,
                tile_size=tile_size, n_workers=n_workers, max_retries=max_retries,
                showProgress=showProgress)

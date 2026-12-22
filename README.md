@@ -22,6 +22,7 @@ All `ee_get_*` functions take these.
 | `reference` | required | Output grid: raster (`.tif`), vector (`.gpkg`, `.shp`, ...), GeoDataFrame or `eetool.Grid` |
 | `start_date`, `end_date` | required | `"20250101"` or `"2025-01-01"`, both included |
 | `res` | `None` | Pixel size in CRS units; `None` = 30 (Landsat/S2), 10 (S1, embedding) |
+| `resample` | `None` | How source pixels are warped to the grid: `None` (nearest), `"bilinear"`, `"bicubic"`, or `"average"` = mean of all valid source pixels in each output pixel (best when `res` is coarser than the data). Any but `None` makes embedding vectors slightly shorter than unit length |
 | `path_out` | `None` | `None` = return a `RasterResult`; a path = write GeoTIFF(s), return path(s) |
 | `layout` | `"stack"` | With `path_out`, see below |
 | `tile_size` | `None` | Pixels per tile side per request; `None` = auto (256, smaller when there are many bands, so a request stays under the Earth Engine limit; above 500 bands a tile takes several requests). A tile that is still too large is split automatically |
@@ -69,7 +70,6 @@ Landsat / Sentinel-2 composite every `time_step` days. Output: int16, reflectanc
 | `s2_cs_threshold` | `0.6` | Sentinel-2 Cloud Score+ threshold (higher = stricter) |
 | `s2_nir` | `"B8A"` | Landsat + S2 mixed: S2 band used as `nir` (`"B8A"` or `"B8"`) |
 | `mask_snow` | `True` | Also mask snow/ice |
-| `resample` | `None` | `None` (nearest), `"bilinear"`, `"bicubic"` |
 | `use_harmonized_landsat_s2` | `False` | Use NASA HLS v2.0 (`"L8"`, `"L9"`, S2 only; default sensors `("L8", "L9", "S2")`) |
 
 ```python
@@ -199,7 +199,7 @@ Sentinel-1 GRD backscatter every `time_step` days. Output: uint16 (`decode()` gi
 | `time_step` | `10` | Days per step; `None` = one composite |
 | `orbit` | `"ASCENDING"` | `"ASCENDING"`, `"DESCENDING"`, `"BOTH"` |
 | `reducer` | `"mean"` | `"mean"`, `"median"`, `"min"`, `"max"` |
-| `linear` | `False` | Average in linear power instead of dB |
+| `linear` | `False` | Average in linear power instead of dB (`reducer="mean"` and `resample="average"`) |
 | `relative_orbits` | `None` | Only these relative orbits, e.g. `[117]` |
 | `platforms` | `None` | Only these satellites, e.g. `["A", "C"]` |
 | `mask_border_noise` | `True` | Mask values below -30 dB |
@@ -209,6 +209,9 @@ Sentinel-1 GRD backscatter every `time_step` days. Output: uint16 (`decode()` gi
 s1 = eetool.ee_get_s1_composite("ref.gpkg", "2024-01-01", "2024-12-31",
                                 polarizations=["VV", "VH"], time_step=10)
 db = s1.decode()   # float32 dB, NaN = no data
+
+s1_50m = eetool.ee_get_s1_composite("ref.gpkg", "2024-01-01", "2024-12-31",
+                                    res=50, resample="average")
 ```
 
 ## `ee_get_annual_embedding`

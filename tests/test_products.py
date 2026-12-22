@@ -239,6 +239,49 @@ def test_s1_readme_db_conversions(tmp_path, ref_tif):
         assert np.allclose(db, db_true, atol=0.001, equal_nan=True)
 
 
+@pytest.mark.parametrize("func, args", [
+    ("ee_get_landsat_s2_te", ("20240101", "20240131")),
+    ("ee_get_landsat_s2_stm", ("20240101", "20240131")),
+    ("ee_get_landsat_s2_raw", ("20240101", "20240131")),
+    ("ee_get_s1_composite", ("20240101", "20240131")),
+    ("ee_get_annual_embedding", (2024,)),
+])
+def test_resample_is_a_shared_argument(func, args, monkeypatch):
+    import inspect
+    import sys
+
+    f = getattr(eetool, func)
+    seen = []
+    monkeypatch.setattr(sys.modules[f.__module__], "run",
+                        lambda product, reference, **kw: seen.append(product.resample))
+    for value in (None, "bilinear", "bicubic", "average"):
+        f("ref.tif", *args, res=50, resample=value)
+    f("ref.tif", *args)
+    assert seen == [None, "bilinear", "bicubic", "average", None]
+    with pytest.raises(ValueError, match="resample must be"):
+        f("ref.tif", *args, resample="cubic")
+    param = inspect.signature(f).parameters["resample"]
+    assert param.kind is param.KEYWORD_ONLY and "resample" in f.__doc__
+
+
+def test_average_masks_before_and_interpolation_after(monkeypatch):
+    """Averaging must see only valid pixels; interpolation keeps the mask nearest."""
+    import ee
+
+    class Image:
+        def __init__(self, calls=()):
+            self.calls = list(calls)
+
+        def __getattr__(self, name):
+            return lambda *a, **k: Image(self.calls + [name])
+
+    monkeypatch.setattr(ee, "Reducer", Image())
+    calls = {r: eetool.AnnualEmbedding(2024, resample=r).resampled(Image(), "mask").calls
+             for r in (None, "bilinear", "average")}
+    assert calls == {None: ["updateMask"], "bilinear": ["resample", "updateMask"],
+                     "average": ["updateMask", "reduceResolution", "mask"]}
+
+
 # --- raw scenes --------------------------------------------------------------
 HLS_ROWS = [  # (source, system:index, time in ms, platform), not in order
     ("S2", "T10SFG_20170130T185621", 1485802581000, "S2A"),

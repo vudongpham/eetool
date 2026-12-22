@@ -277,6 +277,12 @@ def get(product, reference: GridLike, **kwargs):
         eetool.get("s1_composite", "ref.tif", start_date="20240101",
                         end_date="20241231",
                         polarizations=["VV", "VH"], path_out="s1.tif")
+
+    Every eetool product also takes ``resample``: how source pixels are warped
+    to the grid. ``None`` (default) is nearest neighbour, ``"bilinear"`` and
+    ``"bicubic"`` interpolate the nearest few pixels (quality masks stay nearest
+    neighbour), and ``"average"`` is the mean of all valid source pixels inside
+    each output pixel, the one to use for ``res`` coarser than the data.
     """
     options = {k: kwargs.pop(k) for k in list(kwargs) if k in DOWNLOAD_OPTIONS}
     if isinstance(product, str):

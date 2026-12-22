@@ -19,7 +19,8 @@ from typing import Sequence
 
 import numpy as np
 
-from ..core import Encoding, Product, register, resolve_period, run, split_period
+from ..core import (Encoding, Product, check_resample, register, resolve_period, run,
+                    split_period)
 from ..core.grid import GridLike
 
 #: bands shared by Landsat and Sentinel-2 (used whenever Landsat is selected)
@@ -223,13 +224,11 @@ class _LandsatS2Base(Product):
             raise ValueError("s2_nir must be 'B8A' or 'B8'")
         if not 0 <= s2_cs_threshold <= 1:
             raise ValueError("s2_cs_threshold must be in [0, 1]")
-        if resample not in (None, "bilinear", "bicubic"):
-            raise ValueError("resample must be None, 'bilinear' or 'bicubic'")
         self.max_scene_cloud = max_scene_cloud
         self.s2_nir = s2_nir
         self.s2_cs_threshold = s2_cs_threshold
         self.mask_snow = mask_snow
-        self.resample = resample
+        self.resample = check_resample(resample)
 
         if self.landsat_keys and self.s2_platforms is not None and not self.hls:
             warnings.warn(
@@ -353,10 +352,7 @@ class _LandsatS2Base(Product):
         # Fmask bits: 1 cloud, 2 adjacent to cloud/shadow, 3 cloud shadow, 4 snow/ice
         bits = 0b1110 | ((1 << 4) if self.mask_snow else 0)
         clear = image.select("Fmask").bitwiseAnd(bits).eq(0)
-        optical = image.select(src_bands, names)
-        if self.resample:
-            optical = optical.resample(self.resample)  # masks stay nearest-neighbour
-        optical = optical.toFloat().updateMask(clear)
+        optical = self.resampled(image.select(src_bands, names), clear).toFloat()
         return ee.Image(optical.copyProperties(image, ["system:time_start"]))
 
     def _prep_landsat(self, image, src_bands):
@@ -366,12 +362,9 @@ class _LandsatS2Base(Product):
         bits = 0b11111 | ((1 << 5) if self.mask_snow else 0)
         clear = image.select("QA_PIXEL").bitwiseAnd(bits).eq(0)
         unsaturated = image.select("QA_RADSAT").eq(0)
-        optical = image.select(src_bands, COMMON_BANDS)
-        if self.resample:
-            optical = optical.resample(self.resample)  # masks stay nearest-neighbour
+        optical = self.resampled(image.select(src_bands, COMMON_BANDS), clear.And(unsaturated))
         # toFloat: one band type for Landsat and S2, so the merged stack can be reduced
-        optical = (optical.multiply(0.0000275).add(-0.2).toFloat()
-                   .updateMask(clear).updateMask(unsaturated))
+        optical = optical.multiply(0.0000275).add(-0.2).toFloat()
         return ee.Image(optical.copyProperties(image, ["system:time_start"]))
 
     def _prep_s2(self, image):
@@ -381,10 +374,8 @@ class _LandsatS2Base(Product):
         bad_scl = [0, 1] + ([11] if self.mask_snow else [])  # no data, defective, snow
         scl_ok = image.select("SCL").remap(bad_scl, [0] * len(bad_scl), 1)
         names, src_bands = self._s2_names_and_sources()
-        optical = image.select(src_bands, names)
-        if self.resample:
-            optical = optical.resample(self.resample)
-        optical = optical.divide(10000).toFloat().updateMask(clear).updateMask(scl_ok)
+        optical = self.resampled(image.select(src_bands, names), clear.And(scl_ok))
+        optical = optical.divide(10000).toFloat()
         return ee.Image(optical.copyProperties(image, ["system:time_start"]))
 
     def collection(self, region):
@@ -704,9 +695,6 @@ _COMMON_DOC = """    sensors : sequence of str, optional
         Cloud Score+ ``cs_cdf`` threshold (0.5-0.65 typical, higher = stricter).
     mask_snow : bool
         Mask snow/ice (Landsat QA bit 5, Sentinel-2 SCL class 11).
-    resample : {None, "bilinear", "bicubic"}
-        Resampling of optical bands when warping scenes to the grid
-        (None = nearest neighbour).
     use_harmonized_landsat_s2 : bool
         False (default): Landsat Collection 2 L2 and Sentinel-2 L2A as above.
         True: NASA HLS v2.0 instead — ``NASA/HLS/HLSL30/v002`` (Landsat 8/9)
@@ -716,7 +704,7 @@ _COMMON_DOC = """    sensors : sequence of str, optional
         Only L8 / L9 and Sentinel-2 can be selected; ``s2_cs_threshold`` is
         not used. Sentinel-2 nir = B8A is the bandpass-adjusted band (B8 and
         the red-edge bands are not adjusted).
-    res, path_out, layout, tile_size, n_workers, max_retries, showProgress
+    res, resample, path_out, layout, tile_size, n_workers, max_retries, showProgress
         Options shared by every eetool function — see :func:`eetool.get`."""
 
 
@@ -731,10 +719,10 @@ def ee_get_landsat_s2_stm(
     s2_nir: str = "B8A",
     s2_cs_threshold: float = 0.6,
     mask_snow: bool = True,
-    resample: str | None = None,
     use_harmonized_landsat_s2: bool = False,
     *,
     res: float | None = None,
+    resample: str | None = None,
     path_out=None,
     layout: str = "stack",
     tile_size: int | None = None,
@@ -792,11 +780,11 @@ def ee_get_landsat_s2_te(
     s2_nir: str = "B8A",
     s2_cs_threshold: float = 0.6,
     mask_snow: bool = True,
-    resample: str | None = None,
     NoDataOut: int = DEFAULT_NODATA,
     use_harmonized_landsat_s2: bool = False,
     *,
     res: float | None = None,
+    resample: str | None = None,
     path_out=None,
     layout: str = "stack",
     tile_size: int | None = None,
@@ -867,11 +855,11 @@ def ee_get_landsat_s2_raw(
     s2_nir: str = "B8A",
     s2_cs_threshold: float = 0.6,
     mask_snow: bool = True,
-    resample: str | None = None,
     NoDataOut: int = DEFAULT_NODATA,
     use_harmonized_landsat_s2: bool = False,
     *,
     res: float | None = None,
+    resample: str | None = None,
     path_out=None,
     layout: str = "stack",
     tile_size: int | None = None,

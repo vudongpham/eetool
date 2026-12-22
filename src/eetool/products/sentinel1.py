@@ -12,7 +12,8 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import Sequence
 
-from ..core import Encoding, Product, register, resolve_period, run, split_period
+from ..core import (Encoding, Product, check_resample, register, resolve_period, run,
+                    split_period)
 from ..core.grid import GridLike
 
 COLLECTION = "COPERNICUS/S1_GRD"
@@ -69,6 +70,7 @@ class S1Composite(Product):
         platforms: Sequence[str] | None = None,
         mask_border_noise: bool = True,
         db_range: tuple[float, float] = DEFAULT_DB_RANGE,
+        resample: str | None = None,
     ):
         self.period = resolve_period(start_date, end_date)
         self.windows = split_period(self.period, time_step)
@@ -98,6 +100,7 @@ class S1Composite(Product):
         self.mask_border_noise = mask_border_noise
         self.db_range = (float(db_range[0]), float(db_range[1]))
         self.encoding = s1_encoding(self.db_range)
+        self.resample = check_resample(resample)
 
     @property
     def times(self) -> list[str]:
@@ -140,11 +143,19 @@ class S1Composite(Product):
 
     def _prep(self, image):
         img = image.select(self.polarizations)
-        if self.mask_border_noise:
-            # Low-value artefacts at swath edges (Earth Engine S1 guide)
-            img = img.updateMask(img.gte(-30))
+        # Low-value artefacts at swath edges (Earth Engine S1 guide)
+        clean = img.gte(-30) if self.mask_border_noise else None
+        if clean is not None:
+            img = img.updateMask(clean)
+        # Masked already, so that noise is not blended into its neighbours. Passing
+        # the mask again removes the pixels that interpolation fills in.
+        # Interpolate in dB also with linear=True: bicubic overshoots to negative power.
+        if self.resample != "average":
+            img = self.resampled(img, clean)
         if self.linear:
             img = img.multiply(0.1 * _LN10).exp()  # 10 ** (dB / 10), keeps band names
+        if self.resample == "average":  # in linear power with linear=True
+            img = self.resampled(img)
         return img.copyProperties(image, ["system:time_start"])
 
     def build_image(self, region):
@@ -197,6 +208,7 @@ def ee_get_s1_composite(
     db_range: tuple[float, float] = DEFAULT_DB_RANGE,
     *,
     res: float | None = None,
+    resample: str | None = None,
     path_out=None,
     layout: str = "stack",
     tile_size: int | None = None,
@@ -226,7 +238,8 @@ def ee_get_s1_composite(
         one composite over the whole period.
     reducer : {"mean", "median", "min", "max"}
     linear : bool
-        Average in linear power instead of dB (only changes "mean").
+        Average in linear power instead of dB (only changes ``reducer="mean"``
+        and ``resample="average"``).
     relative_orbits : sequence of int, optional
         Keep only these relative orbit numbers (consistent viewing geometry).
     platforms : sequence of str, optional
@@ -235,7 +248,7 @@ def ee_get_s1_composite(
         Mask values below -30 dB (swath-edge noise) in every scene.
     db_range : (float, float)
         dB range mapped onto uint16 for storage.
-    res, path_out, layout, tile_size, n_workers, max_retries, showProgress
+    res, resample, path_out, layout, tile_size, n_workers, max_retries, showProgress
         Options shared by all eetool functions (default res: 10 m);
         see :func:`eetool.get`.
 
@@ -251,7 +264,7 @@ def ee_get_s1_composite(
         start_date, end_date, polarizations=polarizations,
         orbit=orbit, time_step=time_step, reducer=reducer, linear=linear,
         relative_orbits=relative_orbits, platforms=platforms,
-        mask_border_noise=mask_border_noise, db_range=db_range,
+        mask_border_noise=mask_border_noise, db_range=db_range, resample=resample,
     )
     return run(product, reference, res=res, path_out=path_out, layout=layout,
                tile_size=tile_size, n_workers=n_workers, max_retries=max_retries,

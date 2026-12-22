@@ -46,6 +46,21 @@ from typing import ClassVar
 from .encoding import Encoding
 from .grid import Grid, Tile
 
+#: values of the ``resample`` argument (None = nearest neighbour)
+RESAMPLING = (None, "bilinear", "bicubic", "average")
+
+#: ``resample="average"``: most source pixels averaged per output pixel. Above
+#: this Earth Engine averages a coarser overview of the source instead.
+MAX_AVERAGE_PIXELS = 1024
+
+
+def check_resample(resample: str | None) -> str | None:
+    """``resample`` itself, or a ValueError if it is not one of ``RESAMPLING``."""
+    if resample not in RESAMPLING:
+        raise ValueError("resample must be None, 'bilinear', 'bicubic' or 'average', "
+                         f"got {resample!r}")
+    return resample
+
 
 class Product(ABC):
     #: registry key, used by ``eetool.get("<name>", ...)``
@@ -59,6 +74,10 @@ class Product(ABC):
 
     #: how values are stored; set as class attribute or in ``__init__``
     encoding: Encoding
+
+    #: how source pixels are warped to the grid, one of ``RESAMPLING``; set in
+    #: ``__init__`` and applied by ``build_image`` with :meth:`resampled`
+    resample: str | None = None
 
     # ------------------------------------------------------------------ #
     # To implement
@@ -114,6 +133,32 @@ class Product(ABC):
     def band_names(self) -> list[str]:
         """Flat, time-major band names (used for 2-D GeoTIFF stacks)."""
         return flat_band_names(self.times, self.channels)
+
+    # ------------------------------------------------------------------ #
+    # Helper for build_image
+    # ------------------------------------------------------------------ #
+    def resampled(self, image, mask=None):
+        """
+        ``image`` masked with ``mask`` and warped with ``self.resample``. Call it
+        on single scenes: a mosaic or composite has lost the projection of its
+        source, so resampling it gives wrong values.
+
+        ``"average"`` masks first, so an output pixel is the mean of its valid
+        source pixels only; otherwise the mask itself is nearest neighbour.
+        """
+        if self.resample == "average":
+            import ee
+
+            if mask is not None:
+                image = image.updateMask(mask)
+            image = image.reduceResolution(ee.Reducer.mean(), bestEffort=True,
+                                           maxPixels=MAX_AVERAGE_PIXELS)
+            # The mask is now the valid fraction, which percentiles and medians
+            # would use as a weight: make it 0 / 1 again.
+            return image.mask(image.mask().gt(0))
+        if self.resample:
+            image = image.resample(self.resample)
+        return image if mask is None else image.updateMask(mask)
 
     # ------------------------------------------------------------------ #
     # Used by the download engine
